@@ -1,0 +1,795 @@
+// =====================================================================
+// Class Binder — the whole app. Plain JavaScript, no build step.
+// Data, logins and files live in Supabase; the page itself is static
+// so it runs on GitHub Pages, Netlify, Vercel or any web host.
+// =====================================================================
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import * as CFG from './config.js';
+
+/* ------------------------------------------------------------------ */
+/* Basics                                                              */
+/* ------------------------------------------------------------------ */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const app = $('#app');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const safeUrl = (u) => (/^https:\/\//i.test(String(u || '')) ? String(u) : '');
+
+const COLORS = ['#2346d6', '#d6452f', '#0f8a7e', '#c98418', '#7a3fd1', '#c2387a', '#2f7fd8', '#5b6b2e', '#14161c'];
+const MAX_FILE = 50 * 1024 * 1024;        // Supabase Free plan per-file limit
+const FREE_STORAGE = 1024 * 1024 * 1024;  // 1 GB on the Free plan
+const BUCKET = 'notes';
+
+const S = {
+  session: null, me: null, settings: { require_approval: false },
+  classes: [], sections: [], notes: [], loadedAt: 0,
+  sec: 'all', tag: null, lastClass: null, q: '',
+};
+
+const configured = !CFG.SUPABASE_URL.includes('YOUR-PROJECT') && !CFG.SUPABASE_ANON_KEY.includes('YOUR-');
+const sb = configured
+  ? createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY, { auth: { flowType: 'pkce', detectSessionInUrl: true, persistSession: true } })
+  : null;
+
+const cls = (id) => S.classes.find((c) => c.id === id);
+const sec = (id) => S.sections.find((s) => s.id === id);
+const colorOf = (c) => (COLORS.includes(c?.color) ? c.color : COLORS[0]);
+const published = () => S.notes.filter((n) => n.status === 'published');
+const myDrafts = () => S.notes.filter((n) => n.status === 'draft' && n.author_id === S.me?.id);
+const isAdmin = () => S.me?.role === 'admin';
+const canEdit = (n) => n && (n.author_id === S.me?.id || isAdmin());
+const authorName = (n) => n.author?.display_name || 'A classmate';
+const firstName = (s) => String(s || '').split(' ')[0];
+
+function when(t) {
+  if (!t) return '';
+  const d = new Date(t), now = Date.now(), diff = (now - d) / 1000;
+  if (diff < 60) return 'just now';
+  if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+  if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
+  if (diff < 604800) return Math.floor(diff / 86400) + 'd ago';
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
+}
+const size = (b) => (b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round((b || 0) / 1024)) + ' KB');
+const kind = (mime) => (String(mime).startsWith('image/') ? 'image' : String(mime).startsWith('video/') ? 'video' : 'file');
+const ext = (name) => (String(name).split('.').pop() || 'file').slice(0, 4).toUpperCase();
+
+function initials(name) {
+  const t = String(name || '?').trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase() || '?';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#2346d6"/><text x="20" y="25" font-family="Arial" font-size="15" font-weight="700" fill="#fff" text-anchor="middle">${esc(t)}</text></svg>`;
+  return 'data:image/svg+xml,' + encodeURIComponent(svg);
+}
+const avatar = (p) => safeUrl(p?.avatar_url) || initials(p?.display_name);
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove('show'), 3200);
+}
+function friendlyError(e) {
+  const m = String(e?.message || e || '');
+  if (/row-level security|permission|not allowed|violates/i.test(m)) return "You don't have permission to do that.";
+  if (/exceeded|too large|payload/i.test(m)) return 'That file is too big (50 MB max).';
+  if (/fetch|network/i.test(m)) return 'No connection. Check your internet and try again.';
+  return m || 'Something went wrong. Try again.';
+}
+
+// Two-tap confirm for anything destructive
+function confirmTap(btn) {
+  if (btn.dataset.armed) return true;
+  btn.dataset.armed = '1';
+  const old = btn.textContent;
+  btn.textContent = 'Tap again to confirm';
+  setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = old; } }, 3500);
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Markdown-lite: # headings, **bold**, *italic*, `code`, lists,       */
+/* > quotes, ``` code blocks, [links](https://...) and bare https links */
+/* ------------------------------------------------------------------ */
+function inline(t) {
+  return esc(t)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
+    .replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/(^|[\s(])(https:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+}
+function md(src) {
+  const lines = String(src || '').replace(/\r/g, '').split('\n');
+  let out = '', list = null, code = null, para = [];
+  const flushP = () => { if (para.length) { out += '<p>' + para.map(inline).join('<br>') + '</p>'; para = []; } };
+  const flushL = () => { if (list) { out += `</${list}>`; list = null; } };
+  for (const line of lines) {
+    if (code !== null) {
+      if (/^```/.test(line)) { out += '<pre><code>' + esc(code.join('\n')) + '</code></pre>'; code = null; } else code.push(line);
+      continue;
+    }
+    if (/^```/.test(line)) { flushP(); flushL(); code = []; continue; }
+    let m;
+    if ((m = line.match(/^(#{1,3})\s+(.*)/))) { flushP(); flushL(); const tag = m[1].length === 1 ? 'h2' : 'h3'; out += `<${tag}>${inline(m[2])}</${tag}>`; continue; }
+    if ((m = line.match(/^>\s?(.*)/))) { flushP(); flushL(); out += `<blockquote>${inline(m[1])}</blockquote>`; continue; }
+    if ((m = line.match(/^\s*[-*•]\s+(.*)/))) { flushP(); if (list !== 'ul') { flushL(); out += '<ul>'; list = 'ul'; } out += `<li>${inline(m[1])}</li>`; continue; }
+    if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) { flushP(); if (list !== 'ol') { flushL(); out += '<ol>'; list = 'ol'; } out += `<li>${inline(m[1])}</li>`; continue; }
+    if (!line.trim()) { flushP(); flushL(); continue; }
+    flushL(); para.push(line);
+  }
+  if (code !== null) out += '<pre><code>' + esc(code.join('\n')) + '</code></pre>';
+  flushP(); flushL();
+  return out;
+}
+const plain = (s) => String(s || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*`>\[\]]/g, '').replace(/\(https?:\/\/[^)]+\)/g, '').replace(/\s+/g, ' ').trim();
+function youtubeIds(body) {
+  const ids = new Set(), re = /(?:youtube\.com\/(?:watch\?(?:[^\s]*&)?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([\w-]{11})/g;
+  let m; while ((m = re.exec(String(body || '')))) ids.add(m[1]);
+  return [...ids];
+}
+
+/* ------------------------------------------------------------------ */
+/* Data                                                                */
+/* ------------------------------------------------------------------ */
+async function loadAll() {
+  const [c, s, n, st] = await Promise.all([
+    sb.from('classes').select('*').order('position').order('name'),
+    sb.from('sections').select('*').order('position').order('name'),
+    sb.from('notes')
+      .select('id,class_id,section_id,author_id,title,body,tags,status,pinned,created_at,updated_at,published_at,author:profiles(display_name,avatar_url),attachments(id,mime,size)')
+      .order('created_at', { ascending: false }).limit(2000),
+    sb.from('settings').select('*').eq('id', 1).maybeSingle(),
+  ]);
+  const err = c.error || s.error || n.error;
+  if (err) toast(friendlyError(err));
+  S.classes = c.data || S.classes;
+  S.sections = s.data || S.sections;
+  S.notes = (n.data || S.notes).map((x) => ({ ...x, tags: Array.isArray(x.tags) ? x.tags : [], attachments: x.attachments || [] }));
+  if (st.data) S.settings = st.data;
+  S.loadedAt = Date.now();
+}
+async function signedUrls(paths) {
+  if (!paths.length) return {};
+  const { data } = await sb.storage.from(BUCKET).createSignedUrls(paths, 3600);
+  const map = {};
+  (data || []).forEach((d) => { if (d.signedUrl) map[d.path] = d.signedUrl; });
+  return map;
+}
+async function deleteNote(id) {
+  const { data: atts } = await sb.from('attachments').select('path').eq('note_id', id);
+  if (atts?.length) await sb.storage.from(BUCKET).remove(atts.map((a) => a.path));
+  const { error } = await sb.from('notes').delete().eq('id', id);
+  if (error) throw error;
+}
+
+/* ------------------------------------------------------------------ */
+/* Start-up and sign-in                                                */
+/* ------------------------------------------------------------------ */
+document.title = CFG.SITE_NAME;
+$('#brandName').textContent = CFG.SITE_NAME;
+
+function chrome(on) {
+  $('#topbar').hidden = !on;
+  $('#tabbar').hidden = !on;
+  $$('.admin-only').forEach((el) => (el.hidden = !isAdmin()));
+  if (on) $('#meAvatar').src = avatar(S.me);
+}
+
+let booting = true;
+async function start() {
+  if (!sb) return viewSetup();
+  const qs = new URLSearchParams(location.search);
+  const authErr = qs.get('error_description');
+  const { data } = await sb.auth.getSession();
+  if (location.search) history.replaceState(null, '', location.pathname + location.hash);
+  if (authErr) toast(authErr);
+  await onSession(data.session);
+  booting = false;
+  sb.auth.onAuthStateChange((event, session) => {
+    if (booting) return;
+    if (event === 'SIGNED_IN' && session?.user?.id !== S.session?.user?.id) setTimeout(() => onSession(session), 0);
+    if (event === 'SIGNED_OUT') setTimeout(() => onSession(null), 0);
+  });
+  addEventListener('hashchange', () => { render(); scrollTo(0, 0); });
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'visible' && S.me?.approved && Date.now() - S.loadedAt > 60000) { await loadAll(); softRender(); }
+  });
+}
+
+async function onSession(session) {
+  S.session = session;
+  if (!session) { S.me = null; chrome(false); return viewAuth(); }
+  let me = null;
+  for (let i = 0; i < 4 && !me; i++) {
+    const { data } = await sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle();
+    me = data;
+    if (!me) await sleep(700);
+  }
+  if (!me) {
+    chrome(false);
+    app.innerHTML = `<div class="auth"><h1>Almost there</h1><p>Your account couldn't be set up. The site owner needs to run the database setup (README step 2).</p><button class="btn block" data-act="signout">Sign out</button></div>`;
+    return;
+  }
+  S.me = me;
+  if (!me.approved) { chrome(false); return viewPending(); }
+  chrome(true);
+  await loadAll();
+  render();
+}
+
+function viewSetup() {
+  app.innerHTML = `<div class="auth"><span class="mark"></span><h1>Almost ready</h1>
+    <p>Open <code>js/config.js</code> and paste in your Supabase project URL and anon key. The README walks you through it in about 10 minutes.</p></div>`;
+}
+
+const GOOGLE_SVG = '<svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>';
+
+function viewAuth() {
+  app.innerHTML = `<div class="auth"><span class="mark"></span>
+    <h1>${esc(CFG.SITE_NAME)}</h1><p>${esc(CFG.TAGLINE)}</p>
+    <div class="stack">
+      ${CFG.GOOGLE_LOGIN ? `<button class="btn block" data-act="google">${GOOGLE_SVG} Continue with Google</button>` : ''}
+      ${CFG.GOOGLE_LOGIN && CFG.EMAIL_LOGIN ? '<div class="or">or</div>' : ''}
+      ${CFG.EMAIL_LOGIN ? `<form id="emailForm"><label for="em" style="margin-top:0">Email</label><input id="em" type="email" required autocomplete="email" placeholder="you@example.com">
+        <button class="btn primary block" style="margin-top:10px">Email me a sign-in link</button></form>` : ''}
+    </div>
+    <p class="small" style="margin-top:22px">Only signed-in classmates can see the notes.</p></div>`;
+  const f = $('#emailForm');
+  if (f) f.onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = f.querySelector('button'); btn.disabled = true;
+    const { error } = await sb.auth.signInWithOtp({ email: $('#em').value.trim(), options: { emailRedirectTo: location.origin + location.pathname } });
+    btn.disabled = false;
+    if (error) return toast(friendlyError(error));
+    f.innerHTML = `<p style="margin:0"><strong>Check your email.</strong> Open the link on this same device to sign in.</p>`;
+  };
+}
+
+function viewPending() {
+  app.innerHTML = `<div class="auth"><span class="mark"></span><h1>Waiting for approval</h1>
+    <p>Hi ${esc(firstName(S.me.display_name))}! An admin needs to approve your account before you can see the notes. Let them know you've signed up.</p>
+    <div class="stack"><button class="btn primary block" data-act="recheck">Check again</button><button class="btn block" data-act="signout">Sign out</button></div></div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Router                                                              */
+/* ------------------------------------------------------------------ */
+const parts = () => location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+
+function render() {
+  if (!S.me?.approved) return;
+  const [v = 'home', id] = parts();
+  $$('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === (v === 'class' || v === 'note' ? 'home' : v)));
+  $$('.admin-only').forEach((el) => (el.hidden = !isAdmin()));
+  if (v !== 'new' && v !== 'edit') F = null;
+  if (v === 'class') return cls(id) ? viewClass(cls(id)) : viewMissing();
+  if (v === 'note') { const n = S.notes.find((x) => x.id === id); return n ? viewNote(n) : viewMissing(); }
+  if (v === 'new') return viewEditor(null, id);
+  if (v === 'edit') { const n = S.notes.find((x) => x.id === id); return canEdit(n) ? viewEditor(n) : viewMissing(); }
+  if (v === 'drafts') return viewDrafts();
+  if (v === 'search') return viewSearch();
+  if (v === 'me') return viewMe();
+  if (v === 'admin') return isAdmin() ? viewAdmin() : viewMissing();
+  return viewHome();
+}
+// Re-render after data changes, but never wipe a note someone is writing
+function softRender() {
+  const [v] = parts();
+  if (v === 'new' || v === 'edit') return;
+  const y = scrollY; render(); scrollTo(0, y);
+}
+function viewMissing() {
+  app.innerHTML = `<div class="empty" style="margin-top:30px">That page isn't here anymore. <a href="#/">Back to classes</a></div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared bits                                                         */
+/* ------------------------------------------------------------------ */
+function noteRow(n, showClass = true) {
+  const c = cls(n.class_id), s = sec(n.section_id), a = n.attachments || [];
+  const counts = ['image', 'video', 'file'].map((k) => { const x = a.filter((t) => kind(t.mime) === k).length; return x ? `${x} ${k}${x > 1 ? 's' : ''}` : ''; }).filter(Boolean);
+  const yt = youtubeIds(n.body).length;
+  if (yt) counts.push(`${yt} video link${yt > 1 ? 's' : ''}`);
+  return `<a class="note-row" style="--c:${colorOf(c)}" href="#/note/${esc(n.id)}">
+    <div class="t">${n.status === 'draft' ? '<span class="badge draft">Draft</span> ' : ''}${n.pinned ? '<span class="badge">Pinned</span> ' : ''}${esc(n.title)}</div>
+    ${plain(n.body) ? `<p class="ex">${esc(plain(n.body).slice(0, 200))}</p>` : ''}
+    <div class="meta">${showClass ? `<span><span class="dot"></span>${esc(c?.code || c?.name || '')}</span>` : ''}${s ? `<span>${esc(s.name)}</span>` : ''}
+      ${counts.length ? `<span>${counts.join(' · ')}</span>` : ''}<span>${esc(authorName(n))}</span><span>${when(n.status === 'draft' ? n.updated_at : n.published_at || n.created_at)}</span></div></a>`;
+}
+function searchHits(q) {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  return published().filter((n) => {
+    const c = cls(n.class_id), s = sec(n.section_id);
+    const hay = [n.title, n.body, n.tags.join(' '), c?.name, c?.code, s?.name, authorName(n)].join(' ').toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+const searchBox = (ph) => `<div class="searchbox"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>
+  <input id="q" type="search" placeholder="${esc(ph)}" aria-label="Search notes" value="${esc(S.q)}" autocomplete="off"></div>`;
+function drawResults() {
+  const box = $('#results'); if (!box) return;
+  const q = S.q.trim();
+  const alt = $('#whenEmpty');
+  if (alt) alt.hidden = !!q;
+  if (!q) { box.innerHTML = ''; return; }
+  const hits = searchHits(q);
+  box.innerHTML = `<p class="muted small">${hits.length} result${hits.length === 1 ? '' : 's'}</p>` +
+    (hits.length ? `<div class="notes">${hits.slice(0, 60).map((n) => noteRow(n)).join('')}</div>` : `<div class="empty">Nothing matches “${esc(q)}”. Try a shorter word.</div>`);
+}
+
+/* ------------------------------------------------------------------ */
+/* Home                                                                */
+/* ------------------------------------------------------------------ */
+function viewHome() {
+  const pub = published();
+  const cards = S.classes.map((c) => {
+    const n = pub.filter((x) => x.class_id === c.id).length;
+    return `<a class="class-card" style="--c:${colorOf(c)}" href="#/class/${esc(c.id)}">
+      <span class="chip-c">${esc((c.code || c.name).slice(0, 5))}</span>
+      <span><span class="name">${esc(c.name)}</span><div class="sub">${n} note${n === 1 ? '' : 's'}</div></span>
+      <span class="arrow" aria-hidden="true">›</span></a>`;
+  }).join('');
+  const drafts = myDrafts().length;
+  app.innerHTML = `<div class="page-head"><h1>Hey ${esc(firstName(S.me.display_name) || 'there')}</h1><p>${esc(CFG.TAGLINE)}</p></div>
+    ${searchBox('Search all notes, tags and classes')}
+    <div id="results"></div>
+    <div id="whenEmpty">
+      ${drafts ? `<a class="note-row" href="#/drafts" style="border-top:1px solid var(--line);margin-bottom:16px"><div class="t">You have ${drafts} unfinished draft${drafts > 1 ? 's' : ''}</div><div class="meta">Tap to keep writing</div></a>` : ''}
+      ${S.classes.length ? `<div class="classes">${cards}</div>` : `<div class="empty">${isAdmin() ? 'No classes yet. Add them in <a href="#/admin">Admin</a>.' : 'The admin hasn’t added classes yet.'}</div>`}
+      ${pub.length ? `<div class="section-title"><h2>Just added</h2></div><div class="notes">${pub.slice(0, 8).map((n) => noteRow(n)).join('')}</div>` : ''}
+    </div>`;
+  drawResults();
+}
+
+function viewSearch() {
+  const tagCount = {};
+  published().forEach((n) => n.tags.forEach((t) => (tagCount[t] = (tagCount[t] || 0) + 1)));
+  const top = Object.entries(tagCount).sort((a, b) => b[1] - a[1]).slice(0, 24);
+  app.innerHTML = `<div class="page-head"><h1>Search</h1></div>${searchBox('Search notes, tags, classes, people')}
+    <div id="results"></div>
+    <div id="whenEmpty">${top.length ? `<h3>Popular tags</h3><div class="tags">${top.map(([t]) => `<button class="tag" data-act="searchtag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : '<p class="muted">Type above to search every published note.</p>'}</div>`;
+  drawResults();
+  const q = $('#q'); q.focus();
+}
+
+/* ------------------------------------------------------------------ */
+/* Class page                                                          */
+/* ------------------------------------------------------------------ */
+function viewClass(c) {
+  if (S.lastClass !== c.id) { S.lastClass = c.id; S.sec = 'all'; S.tag = null; }
+  const secs = S.sections.filter((s) => s.class_id === c.id);
+  const all = published().filter((n) => n.class_id === c.id);
+  let list = S.sec === 'all' ? all : all.filter((n) => n.section_id === S.sec);
+  const tags = [...new Set(list.flatMap((n) => n.tags))].sort();
+  if (S.tag) list = list.filter((n) => n.tags.includes(S.tag));
+  list = [...list].sort((a, b) => (b.pinned - a.pinned) || (new Date(b.published_at || b.created_at) - new Date(a.published_at || a.created_at)));
+  app.innerHTML = `<a class="back" href="#/">‹ All classes</a>
+    <div class="class-hero" style="--c:${colorOf(c)}">${c.code ? `<div class="code">${esc(c.code)}</div>` : ''}<h1>${esc(c.name)}</h1>
+      ${c.description ? `<p>${esc(c.description)}</p>` : ''}<a class="btn" href="#/new/${esc(c.id)}">+ Add a note</a></div>
+    <div class="tabs" role="tablist">
+      <button class="${S.sec === 'all' ? 'on' : ''}" data-act="sec" data-id="all">All · ${all.length}</button>
+      ${secs.map((s) => `<button class="${S.sec === s.id ? 'on' : ''}" data-act="sec" data-id="${esc(s.id)}">${esc(s.name)} · ${all.filter((n) => n.section_id === s.id).length}</button>`).join('')}
+    </div>
+    ${tags.length ? `<div class="tags">${tags.map((t) => `<button class="tag ${S.tag === t ? 'on' : ''}" data-act="tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : '<div style="height:12px"></div>'}
+    ${list.length ? `<div class="notes" style="--c:${colorOf(c)}">${list.map((n) => noteRow(n, false)).join('')}</div>`
+      : `<div class="empty">Nothing here yet. <a href="#/new/${esc(c.id)}">Share the first note.</a></div>`}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Note page                                                           */
+/* ------------------------------------------------------------------ */
+function viewNote(n) {
+  const c = cls(n.class_id), s = sec(n.section_id), yt = youtubeIds(n.body);
+  app.innerHTML = `<a class="back" href="${c ? '#/class/' + esc(c.id) : '#/'}">‹ ${esc(c?.name || 'Classes')}</a>
+    <article style="--c:${colorOf(c)}">
+      <div class="muted small"><span class="dot"></span>${esc(c?.code || '')}${s ? ' · ' + esc(s.name) : ''}</div>
+      <h1 style="margin-top:6px">${esc(n.title)}</h1>
+      <div class="note-meta"><img src="${esc(avatar(n.author))}" alt=""><span><strong style="color:var(--ink)">${esc(authorName(n))}</strong> · ${when(n.published_at || n.created_at)}${n.status === 'draft' ? ' · <span class="badge draft">Draft — only you can see this</span>' : ''}${n.pinned ? ' · <span class="badge">Pinned</span>' : ''}</span></div>
+      ${n.tags.length ? `<div class="tags">${n.tags.map((t) => `<button class="tag" data-act="gotag" data-tag="${esc(t)}" data-cls="${esc(n.class_id)}">#${esc(t)}</button>`).join('')}</div>` : ''}
+      <div class="prose">${md(n.body) || '<p class="muted">No written notes. See the attachments below.</p>'}</div>
+      ${yt.length ? `<div class="media-h">Video guides</div>${yt.map((id) => `<div class="video"><iframe src="https://www.youtube-nocookie.com/embed/${esc(id)}" title="YouTube video" loading="lazy" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></div>`).join('')}` : ''}
+      <div id="media">${n.attachments.length ? '<p class="muted small">Loading attachments…</p>' : ''}</div>
+      ${canEdit(n) || isAdmin() ? `<div class="actions">
+        ${canEdit(n) ? `<a class="btn" href="#/edit/${esc(n.id)}">Edit</a>` : ''}
+        ${isAdmin() && n.status === 'published' ? `<button class="btn" data-act="pin" data-id="${esc(n.id)}">${n.pinned ? 'Unpin' : 'Pin to top'}</button>` : ''}
+        ${canEdit(n) ? `<button class="btn danger" data-act="delnote" data-id="${esc(n.id)}">Delete</button>` : ''}</div>` : ''}
+    </article>`;
+  if (n.attachments.length) loadMedia(n.id);
+}
+async function loadMedia(noteId) {
+  const { data: atts, error } = await sb.from('attachments').select('*').eq('note_id', noteId).order('created_at');
+  const box = $('#media');
+  if (!box || parts()[1] !== noteId) return;
+  if (error) { box.innerHTML = `<p class="muted small">Couldn't load attachments.</p>`; return; }
+  const urls = await signedUrls(atts.map((a) => a.path));
+  const imgs = atts.filter((a) => kind(a.mime) === 'image'), vids = atts.filter((a) => kind(a.mime) === 'video'), files = atts.filter((a) => kind(a.mime) === 'file');
+  const u = (a) => esc(urls[a.path] || '');
+  box.innerHTML =
+    (imgs.length ? `<div class="media-h">Images</div><div class="gallery">${imgs.map((a) => `<button data-act="zoom" data-src="${u(a)}" aria-label="Open ${esc(a.name)}"><img src="${u(a)}" alt="${esc(a.name)}" loading="lazy"></button>`).join('')}</div>` : '') +
+    (vids.length ? `<div class="media-h">Uploaded videos</div>${vids.map((a) => `<div class="video"><video controls playsinline preload="metadata" src="${u(a)}"></video><div class="cap">${esc(a.name)}</div></div>`).join('')}` : '') +
+    (files.length ? `<div class="media-h">Files</div><div class="files">${files.map((a) => `<a class="file" href="${u(a)}" target="_blank" rel="noopener"><span class="ext">${esc(ext(a.name))}</span><span>${esc(a.name)}</span><span class="sz">${size(a.size)}</span></a>`).join('')}</div>` : '');
+}
+
+/* ------------------------------------------------------------------ */
+/* Editor: new note, edit, drafts (cloud) + autosave on this device    */
+/* ------------------------------------------------------------------ */
+let F = null; // editor state
+const localKey = () => `cb:draft:${S.me.id}:${F?.id || 'new'}`;
+function readLocal(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch { return null; } }
+function writeLocal(key, v) { try { v ? localStorage.setItem(key, JSON.stringify(v)) : localStorage.removeItem(key); } catch { /* storage off */ } }
+
+function viewEditor(n, presetClass) {
+  if (!S.classes.length) { app.innerHTML = `<div class="empty" style="margin-top:30px">There are no classes to post in yet.</div>`; return; }
+  if (F && F.id === (n?.id || null) && $('#nf')) return; // already open
+  F = { id: n?.id || null, status: n?.status || 'new', existing: [], removed: [], files: [], dirty: false, saving: false };
+  let v = {
+    class_id: n?.class_id || (cls(presetClass) ? presetClass : S.classes[0].id),
+    section_id: n?.section_id || '', title: n?.title || '', body: n?.body || '', tags: (n?.tags || []).join(', '),
+  };
+  const local = readLocal(localKey());
+  let restored = false;
+  if (local && (!n || new Date(local.savedAt) > new Date(n.updated_at))) { v = { ...v, ...local.v }; restored = true; }
+
+  const isPub = F.status === 'published';
+  app.innerHTML = `<a class="back" href="${n ? '#/note/' + esc(n.id) : '#/'}">‹ ${n ? 'Back to note' : 'Cancel'}</a>
+    <div class="editor"><h1>${n ? (isPub ? 'Edit note' : 'Edit draft') : 'New note'}</h1>
+    ${restored ? `<p class="hint" style="font-size:14px">Brought back your unsaved changes from this device. <button class="btn sm ghost" data-act="discardlocal">Discard them</button></p>` : ''}
+    <form id="nf" autocomplete="off">
+      <div class="two">
+        <div><label for="fc">Class</label><select id="fc">${S.classes.map((c) => `<option value="${esc(c.id)}" ${c.id === v.class_id ? 'selected' : ''}>${esc(c.code ? c.code + ' — ' : '')}${esc(c.name)}</option>`).join('')}</select></div>
+        <div><label for="fs">Section</label><select id="fs"></select></div>
+      </div>
+      <label for="ft">Title</label><input id="ft" maxlength="140" placeholder="e.g. Chapter 4 — Normalisation (1NF to 3NF)" value="${esc(v.title)}">
+      <label for="fb">Notes</label>
+      <div class="row" style="justify-content:space-between">
+        <div class="toolbar" aria-label="Formatting">
+          <button type="button" data-fmt="bold" title="Bold">B</button><button type="button" data-fmt="h" title="Heading">H</button>
+          <button type="button" data-fmt="ul" title="Bullet list">•</button><button type="button" data-fmt="ol" title="Numbered list">1.</button>
+          <button type="button" data-fmt="code" title="Code">{ }</button><button type="button" data-fmt="link" title="Link">🔗</button>
+        </div>
+        <div class="preview-toggle"><button type="button" class="on" data-act="mode" data-m="write">Write</button><button type="button" data-act="mode" data-m="preview">Preview</button></div>
+      </div>
+      <textarea id="fb" placeholder="Type or paste your notes. Paste a YouTube link and it shows up as a video.">${esc(v.body)}</textarea>
+      <div id="pv" class="preview prose" hidden></div>
+      <label for="ftag">Tags</label><input id="ftag" placeholder="exam, chapter 4, past paper" value="${esc(v.tags)}">
+      <p class="hint">Separate with commas. Classmates tap tags to jump to notes.</p>
+      <label>Images, videos and files</label>
+      <label class="dropzone" id="drop"><input id="ff" type="file" multiple accept="image/*,video/*,application/pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.csv,.zip,.cpp,.sql,.java,.py">
+        <strong>Tap to add files</strong> or drop them here<br><span class="small">Photos are shrunk automatically. 50 MB max per file. For long videos, paste a YouTube link instead.</span></label>
+      <div id="atts"></div>
+      <div class="save-bar"><span class="status" id="fstat">${restored ? 'Unsaved changes' : ''}</span>
+        ${!isPub ? `<button type="button" class="btn" data-act="save" data-s="draft">Save draft</button>` : ''}
+        <button type="button" class="btn primary" data-act="save" data-s="published">${isPub ? 'Save changes' : 'Publish'}</button>
+      </div>
+    </form></div>`;
+
+  const fc = $('#fc'), fs = $('#fs');
+  const fillSections = (keep) => {
+    const ss = S.sections.filter((s) => s.class_id === fc.value);
+    fs.innerHTML = '<option value="">General</option>' + ss.map((s) => `<option value="${esc(s.id)}" ${keep === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+  };
+  fillSections(v.section_id);
+  fc.onchange = () => { fillSections(''); dirty(); };
+  $('#nf').addEventListener('input', dirty);
+  $('#nf').addEventListener('change', (e) => { if (e.target.id !== 'ff') dirty(); });
+  $('#ff').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
+  const drop = $('#drop');
+  ['dragenter', 'dragover'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+  drop.addEventListener('drop', (e) => addFiles(e.dataTransfer.files));
+  $('#fb').addEventListener('paste', (e) => { const fl = [...(e.clipboardData?.files || [])]; if (fl.length) { e.preventDefault(); addFiles(fl); } });
+
+  if (n) loadExisting(n.id); else drawAtts();
+  if (restored) F.dirty = true;
+}
+function formValues() {
+  return { class_id: $('#fc').value, section_id: $('#fs').value, title: $('#ft').value, body: $('#fb').value, tags: $('#ftag').value };
+}
+function dirty() {
+  if (!F) return;
+  F.dirty = true;
+  $('#fstat').textContent = 'Unsaved changes';
+  clearTimeout(dirty.t);
+  dirty.t = setTimeout(() => { if (F && $('#nf')) { writeLocal(localKey(), { savedAt: new Date().toISOString(), v: formValues() }); $('#fstat').textContent = 'Saved on this device'; } }, 700);
+}
+async function loadExisting(noteId) {
+  const { data } = await sb.from('attachments').select('*').eq('note_id', noteId).order('created_at');
+  if (!F || F.id !== noteId) return;
+  F.existing = data || [];
+  const imgs = F.existing.filter((a) => kind(a.mime) === 'image');
+  const urls = await signedUrls(imgs.map((a) => a.path));
+  F.existing.forEach((a) => (a.thumb = urls[a.path] || ''));
+  drawAtts();
+}
+function addFiles(list) {
+  for (const f of list) {
+    if (f.size > MAX_FILE && !f.type.startsWith('image/')) { toast(`${f.name} is over 50 MB. Upload it to YouTube or Google Drive and paste the link instead.`); continue; }
+    F.files.push({ file: f, thumb: f.type.startsWith('image/') ? URL.createObjectURL(f) : '' });
+  }
+  F.dirty = true; $('#fstat').textContent = 'Unsaved changes';
+  drawAtts();
+}
+function drawAtts() {
+  const box = $('#atts'); if (!box) return;
+  const item = (name, sz, thumb, note, act, i) => `<div class="att">${thumb ? `<img src="${esc(thumb)}" alt="">` : `<span class="ph">${esc(ext(name))}</span>`}
+    <span class="nm">${esc(name)}<div class="st">${size(sz)}${note ? ' · ' + note : ''}</div></span>
+    <button type="button" class="btn sm ghost danger" data-act="${act}" data-i="${i}">Remove</button></div>`;
+  box.innerHTML = F.existing.map((a, i) => (F.removed.includes(a.id) ? '' : item(a.name, a.size, a.thumb, '', 'rmold', i))).join('') +
+    F.files.map((x, i) => item(x.file.name, x.file.size, x.thumb, 'not uploaded yet', 'rmnew', i)).join('');
+}
+// Shrink big photos before upload so the 1 GB lasts much longer
+async function shrinkImage(file) {
+  if (!/^image\/(jpeg|png|webp|heic|heif)$/i.test(file.type) || file.size < 700 * 1024) return file;
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 1800 / Math.max(bmp.width, bmp.height));
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(bmp.width * scale); cv.height = Math.round(bmp.height * scale);
+    const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.drawImage(bmp, 0, 0, cv.width, cv.height);
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.82));
+    if (blob && blob.size < file.size) return new File([blob], file.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' });
+  } catch { /* keep original */ }
+  return file;
+}
+const safeName = (s) => String(s).normalize('NFKD').replace(/[^\w.\-]+/g, '-').replace(/-+/g, '-').slice(-80) || 'file';
+
+async function saveNote(status) {
+  if (!F || F.saving) return;
+  const v = formValues();
+  const title = v.title.trim() || (status === 'draft' ? 'Untitled draft' : '');
+  if (!title) { toast('Give your note a title first.'); $('#ft').focus(); return; }
+  if (status === 'published' && !v.body.trim() && !F.files.length && !F.existing.filter((a) => !F.removed.includes(a.id)).length) { toast('Add some notes or a file before publishing.'); return; }
+  F.saving = true;
+  $$('[data-act="save"]').forEach((b) => (b.disabled = true));
+  const stat = $('#fstat');
+  const oldKey = localKey();
+  try {
+    const tags = [...new Set(v.tags.split(',').map((t) => t.trim().toLowerCase().replace(/^#/, '')).filter(Boolean))].slice(0, 12);
+    const existing = F.id ? S.notes.find((x) => x.id === F.id) : null;
+    const row = {
+      class_id: v.class_id, section_id: v.section_id || null, title, body: v.body, tags, status,
+      published_at: status === 'published' ? existing?.published_at || new Date().toISOString() : null,
+    };
+    stat.textContent = 'Saving…';
+    if (!F.id) {
+      const { data, error } = await sb.from('notes').insert({ ...row, author_id: S.me.id }).select('id').single();
+      if (error) throw error;
+      F.id = data.id;
+    } else {
+      const { error } = await sb.from('notes').update(row).eq('id', F.id);
+      if (error) throw error;
+    }
+    // Remove attachments the person took off
+    const gone = F.existing.filter((a) => F.removed.includes(a.id));
+    if (gone.length) {
+      await sb.storage.from(BUCKET).remove(gone.map((a) => a.path));
+      await sb.from('attachments').delete().in('id', gone.map((a) => a.id));
+      F.existing = F.existing.filter((a) => !F.removed.includes(a.id)); F.removed = [];
+    }
+    // Upload new files one by one
+    for (let i = 0; i < F.files.length; i++) {
+      const raw = F.files[i].file;
+      stat.textContent = `Uploading ${i + 1} of ${F.files.length}…`;
+      const file = await shrinkImage(raw);
+      if (file.size > MAX_FILE) throw new Error(`${raw.name} is over 50 MB.`);
+      const path = `${S.me.id}/${F.id}/${Date.now()}-${safeName(file.name)}`;
+      const up = await sb.storage.from(BUCKET).upload(path, file, { contentType: file.type || 'application/octet-stream', upsert: false });
+      if (up.error) throw up.error;
+      const { error } = await sb.from('attachments').insert({ note_id: F.id, path, name: file.name, mime: file.type || 'application/octet-stream', size: file.size });
+      if (error) throw error;
+      F.files.splice(i, 1); i--;
+    }
+    writeLocal(oldKey, null); writeLocal(`cb:draft:${S.me.id}:${F.id}`, null);
+    const id = F.id;
+    F.dirty = false; F = null;
+    await loadAll();
+    toast(status === 'draft' ? 'Draft saved. Only you can see it.' : 'Published. Thanks for sharing!');
+    location.hash = status === 'draft' ? '#/drafts' : `#/note/${id}`;
+  } catch (e) {
+    toast(friendlyError(e));
+    if (stat) stat.textContent = 'Not saved yet';
+    if (F) F.saving = false;
+    $$('[data-act="save"]').forEach((b) => (b.disabled = false));
+  }
+}
+function formatText(kind) {
+  const ta = $('#fb'); const s = ta.selectionStart, e = ta.selectionEnd, sel = ta.value.slice(s, e);
+  const lineStart = ta.value.lastIndexOf('\n', s - 1) + 1;
+  let insert, start = s, end = e;
+  if (kind === 'bold') insert = `**${sel || 'bold text'}**`;
+  else if (kind === 'code') insert = sel.includes('\n') ? '```\n' + sel + '\n```' : '`' + (sel || 'code') + '`';
+  else if (kind === 'link') insert = `[${sel || 'link text'}](https://)`;
+  else {
+    const prefix = kind === 'h' ? '## ' : kind === 'ul' ? '- ' : '1. ';
+    start = lineStart; const block = ta.value.slice(lineStart, e) || '';
+    insert = block.split('\n').map((l, i) => (kind === 'ol' ? `${i + 1}. ` : prefix) + l.replace(/^(#{1,3}|[-*•]|\d+[.)])\s+/, '')).join('\n');
+  }
+  ta.setRangeText(insert, start, end, 'end'); ta.focus(); dirty();
+}
+
+/* ------------------------------------------------------------------ */
+/* Drafts                                                              */
+/* ------------------------------------------------------------------ */
+function viewDrafts() {
+  const drafts = myDrafts().sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
+  const local = readLocal(`cb:draft:${S.me.id}:new`);
+  app.innerHTML = `<div class="page-head"><h1>My drafts</h1><p>Only you can see drafts. Publish one when it's ready.</p></div>
+    ${local && (local.v.title || local.v.body) ? `<div class="notes" style="margin-bottom:18px"><a class="note-row" href="#/new"><div class="t"><span class="badge draft">On this device</span> ${esc(local.v.title || 'Untitled note')}</div><div class="meta">Not saved to the binder yet · tap to keep writing</div></a></div>` : ''}
+    ${drafts.length ? `<div class="notes">${drafts.map((n) => noteRow(n)).join('')}</div>` : (local ? '' : `<div class="empty">No drafts. Start a note and tap <strong>Save draft</strong> to finish it later.<br><br><a class="btn primary" href="#/new">New note</a></div>`)}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* My account                                                          */
+/* ------------------------------------------------------------------ */
+function viewMe() {
+  const mine = published().filter((n) => n.author_id === S.me.id);
+  app.innerHTML = `<div class="page-head row" style="gap:14px"><img src="${esc(avatar(S.me))}" alt="" style="width:56px;height:56px;border-radius:50%;object-fit:cover">
+      <div><h1 style="font-size:24px">${esc(S.me.display_name || 'You')}</h1><div class="muted small">${esc(S.session.user.email || '')} · ${isAdmin() ? 'Admin' : 'Member'}</div></div></div>
+    <form id="meForm"><label for="dn">Name classmates see</label><div class="row"><input id="dn" class="grow" style="flex:1 1 200px" maxlength="60" value="${esc(S.me.display_name || '')}"><button class="btn">Save</button></div></form>
+    ${isAdmin() ? `<a class="btn block" href="#/admin" style="margin-top:20px">Open admin panel</a>` : ''}
+    <div class="section-title"><h2>My notes</h2><span class="muted small">${mine.length}</span></div>
+    ${mine.length ? `<div class="notes">${mine.map((n) => noteRow(n)).join('')}</div>` : '<p class="muted">You haven’t published anything yet.</p>'}
+    <button class="btn block" data-act="signout" style="margin-top:28px">Sign out</button>`;
+  $('#meForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const name = $('#dn').value.trim(); if (!name) return;
+    const { error } = await sb.from('profiles').update({ display_name: name }).eq('id', S.me.id);
+    if (error) return toast(friendlyError(error));
+    S.me.display_name = name; await loadAll(); toast('Name updated.'); render();
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Admin panel                                                         */
+/* ------------------------------------------------------------------ */
+function viewAdmin() {
+  const pub = published();
+  const used = S.notes.reduce((t, n) => t + n.attachments.reduce((a, x) => a + (Number(x.size) || 0), 0), 0);
+  const pct = Math.min(100, (used / FREE_STORAGE) * 100);
+  app.innerHTML = `<div class="page-head"><h1>Admin</h1><p>Set up classes, approve classmates and keep the binder tidy.</p></div>
+    <div class="stats">
+      <div class="stat"><b>${S.classes.length}</b><span>classes</span></div>
+      <div class="stat"><b>${pub.length}</b><span>published notes</span></div>
+      <div class="stat"><b id="memberCount">–</b><span>members</span></div>
+      <div class="stat"><b>${size(used)}</b><span>files stored</span></div>
+    </div>
+    <div class="meter" aria-label="Storage used"><i class="${pct > 85 ? 'warn' : ''}" style="width:${pct.toFixed(1)}%"></i></div>
+    <p class="hint">${pct.toFixed(1)}% of the free 1 GB. When it gets close, delete old notes with big files (deleting a note deletes its files too).</p>
+
+    <div class="section-title"><h2>Classes</h2></div>
+    ${S.classes.map((c) => adminClass(c)).join('')}
+    <button class="btn hl" data-act="addclass" style="margin-top:6px">+ Add a class</button>
+
+    <div class="section-title"><h2>Members</h2></div>
+    <label class="switch"><span>New sign-ups need my approval<div class="hint" style="font-weight:400">Turn on if strangers might find the link.</div></span>
+      <input type="checkbox" id="reqApp" ${S.settings.require_approval ? 'checked' : ''}></label>
+    <div id="members" class="panel" style="padding:4px 14px"><p class="muted small">Loading members…</p></div>
+
+    <div class="section-title"><h2>All notes</h2><span class="muted small">${pub.length}</span></div>
+    <div class="panel" style="padding:4px 14px">${pub.map((n) => `<div class="line-item"><span class="dot" style="--c:${colorOf(cls(n.class_id))}"></span>
+      <a class="nm" href="#/note/${esc(n.id)}">${esc(n.title)}</a>
+      <button class="btn sm ghost" data-act="pin" data-id="${esc(n.id)}">${n.pinned ? 'Unpin' : 'Pin'}</button>
+      <button class="btn sm ghost danger" data-act="delnote" data-id="${esc(n.id)}">Delete</button></div>`).join('') || '<p class="muted small">No notes yet.</p>'}</div>`;
+  $('#reqApp').onchange = async (e) => {
+    const { error } = await sb.from('settings').update({ require_approval: e.target.checked }).eq('id', 1);
+    if (error) { e.target.checked = !e.target.checked; return toast(friendlyError(error)); }
+    S.settings.require_approval = e.target.checked;
+    toast(e.target.checked ? 'New sign-ups will wait for approval.' : 'Anyone who signs in can join.');
+  };
+  loadMembers();
+}
+function adminClass(c) {
+  const secs = S.sections.filter((s) => s.class_id === c.id);
+  const id = esc(c.id);
+  return `<details class="panel" style="--c:${colorOf(c)}" data-cid="${id}"><summary><span class="sw"></span>${esc(c.code ? c.code + ' — ' : '')}${esc(c.name)}<span class="chev">›</span></summary><div class="body">
+    <div class="two"><div><label>Name</label><input data-f="name" value="${esc(c.name)}"></div><div><label>Course code</label><input data-f="code" value="${esc(c.code || '')}"></div></div>
+    <label>Description</label><input data-f="description" value="${esc(c.description || '')}">
+    <div class="two"><div><label>Order on home page</label><input data-f="position" type="number" inputmode="numeric" value="${Number(c.position) || 0}"></div>
+      <div><label>Colour</label><div class="swatches">${COLORS.map((k) => `<label style="--c:${k}"><input type="radio" name="col-${id}" value="${k}" ${colorOf(c) === k ? 'checked' : ''}><span></span></label>`).join('')}</div></div></div>
+    <div class="row" style="margin-top:14px"><button class="btn primary sm" data-act="saveclass" data-id="${id}">Save class</button><button class="btn sm ghost danger" data-act="delclass" data-id="${id}">Delete class</button></div>
+    <h3 style="margin-top:20px">Sections</h3>
+    ${secs.map((s) => `<div class="line-item"><input data-sec="${esc(s.id)}" value="${esc(s.name)}" aria-label="Section name" style="flex:1"><button class="btn sm" data-act="savesec" data-id="${esc(s.id)}">Rename</button><button class="btn sm ghost danger" data-act="delsec" data-id="${esc(s.id)}">Delete</button></div>`).join('') || '<p class="muted small">No sections yet.</p>'}
+    <div class="line-item"><input id="newsec-${id}" placeholder="New section, e.g. Labs" style="flex:1"><button class="btn sm hl" data-act="addsec" data-id="${id}">Add</button></div>
+  </div></details>`;
+}
+async function loadMembers() {
+  const { data, error } = await sb.from('profiles').select('*').order('created_at');
+  const box = $('#members'); if (!box) return;
+  if (error) { box.innerHTML = `<p class="muted small">${esc(friendlyError(error))}</p>`; return; }
+  $('#memberCount').textContent = data.filter((p) => p.approved).length;
+  const pending = data.filter((p) => !p.approved);
+  const row = (p) => `<div class="line-item"><img src="${esc(avatar(p))}" alt=""><span class="nm">${esc(p.display_name || 'No name')}${p.id === S.me.id ? ' (you)' : ''}<div class="hint" style="margin:0">${p.role === 'admin' ? 'Admin' : 'Member'} · joined ${when(p.created_at)}</div></span>
+    ${p.id === S.me.id ? '' : !p.approved
+      ? `<button class="btn sm primary" data-act="approve" data-id="${esc(p.id)}">Approve</button><button class="btn sm ghost danger" data-act="block" data-id="${esc(p.id)}">Decline</button>`
+      : `<button class="btn sm" data-act="role" data-id="${esc(p.id)}" data-role="${p.role === 'admin' ? 'member' : 'admin'}">${p.role === 'admin' ? 'Remove admin' : 'Make admin'}</button><button class="btn sm ghost danger" data-act="block" data-id="${esc(p.id)}">Remove</button>`}</div>`;
+  box.innerHTML = (pending.length ? `<h3 style="margin:12px 0 4px">Waiting for approval (${pending.length})</h3>${pending.map(row).join('')}<h3 style="margin:16px 0 4px">Members</h3>` : '') +
+    data.filter((p) => p.approved).map(row).join('');
+}
+
+/* ------------------------------------------------------------------ */
+/* One click handler for everything                                    */
+/* ------------------------------------------------------------------ */
+document.addEventListener('click', async (e) => {
+  const fmt = e.target.closest('[data-fmt]');
+  if (fmt) { formatText(fmt.dataset.fmt); return; }
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  const { act, id } = b.dataset;
+  const run = async (fn, ok) => { b.disabled = true; try { await fn(); if (ok) toast(ok); await loadAll(); softRender(); } catch (err) { toast(friendlyError(err)); } finally { if (b.isConnected) b.disabled = false; } };
+
+  switch (act) {
+    case 'google': {
+      const { error } = await sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.origin + location.pathname } });
+      if (error) toast(friendlyError(error));
+      return;
+    }
+    case 'signout': await sb.auth.signOut(); location.hash = '#/'; return;
+    case 'recheck': return onSession(S.session);
+    case 'sec': S.sec = id; S.tag = null; return render();
+    case 'tag': S.tag = S.tag === b.dataset.tag ? null : b.dataset.tag; return render();
+    case 'gotag': S.lastClass = b.dataset.cls; S.sec = 'all'; S.tag = b.dataset.tag; location.hash = '#/class/' + b.dataset.cls; return;
+    case 'searchtag': S.q = b.dataset.tag; $('#q').value = S.q; return drawResults();
+    case 'zoom': { const lb = $('#lightbox'); lb.querySelector('img').src = b.dataset.src; lb.hidden = false; return; }
+    case 'mode': {
+      const pv = $('#pv'), ta = $('#fb'), prev = b.dataset.m === 'preview';
+      $$('[data-act="mode"]').forEach((x) => x.classList.toggle('on', x === b));
+      pv.innerHTML = md(ta.value) || '<p class="muted">Nothing to preview yet.</p>';
+      pv.hidden = !prev; ta.hidden = prev; $('.toolbar').style.visibility = prev ? 'hidden' : 'visible';
+      return;
+    }
+    case 'discardlocal': { writeLocal(localKey(), null); const keep = F?.id; F = null; if (keep) { location.hash = '#/note/' + keep; } else { render(); } return; }
+    case 'rmold': F.removed.push(F.existing[+b.dataset.i].id); F.dirty = true; return drawAtts();
+    case 'rmnew': { const x = F.files.splice(+b.dataset.i, 1)[0]; if (x?.thumb) URL.revokeObjectURL(x.thumb); return drawAtts(); }
+    case 'save': return saveNote(b.dataset.s);
+    case 'delnote':
+      if (!confirmTap(b)) return;
+      b.disabled = true;
+      try { await deleteNote(id); toast('Note and its files deleted.'); await loadAll(); if (parts()[0] === 'note') location.hash = '#/'; else softRender(); }
+      catch (err) { toast(friendlyError(err)); b.disabled = false; }
+      return;
+    case 'pin': { const n = S.notes.find((x) => x.id === id); return run(async () => { const { error } = await sb.from('notes').update({ pinned: !n.pinned }).eq('id', id); if (error) throw error; }, n.pinned ? 'Unpinned.' : 'Pinned to the top.'); }
+    case 'addclass': return run(async () => { const { error } = await sb.from('classes').insert({ name: 'New class', code: '', color: COLORS[S.classes.length % COLORS.length], position: S.classes.length + 1 }); if (error) throw error; }, 'Class added. Open it below to name it.');
+    case 'saveclass': {
+      const p = b.closest('[data-cid]'); const g = (f) => p.querySelector(`[data-f="${f}"]`).value.trim();
+      const color = p.querySelector('input[type=radio]:checked')?.value || COLORS[0];
+      return run(async () => { const { error } = await sb.from('classes').update({ name: g('name') || 'Untitled class', code: g('code'), description: g('description'), position: Number(g('position')) || 0, color }).eq('id', id); if (error) throw error; }, 'Class saved.');
+    }
+    case 'delclass': {
+      const k = S.notes.filter((n) => n.class_id === id).length;
+      if (k) return toast(`This class has ${k} note${k > 1 ? 's' : ''}. Delete or move them first.`);
+      if (!confirmTap(b)) return;
+      return run(async () => { const { error } = await sb.from('classes').delete().eq('id', id); if (error) throw error; }, 'Class deleted.');
+    }
+    case 'addsec': {
+      const inp = document.getElementById('newsec-' + id); const name = inp.value.trim(); if (!name) return inp.focus();
+      return run(async () => { const { error } = await sb.from('sections').insert({ class_id: id, name, position: S.sections.filter((s) => s.class_id === id).length + 1 }); if (error) throw error; }, 'Section added.');
+    }
+    case 'savesec': {
+      const name = document.querySelector(`[data-sec="${CSS.escape(id)}"]`).value.trim(); if (!name) return;
+      return run(async () => { const { error } = await sb.from('sections').update({ name }).eq('id', id); if (error) throw error; }, 'Section renamed.');
+    }
+    case 'delsec': {
+      const k = S.notes.filter((n) => n.section_id === id).length;
+      if (!confirmTap(b)) return;
+      return run(async () => { const { error } = await sb.from('sections').delete().eq('id', id); if (error) throw error; }, k ? `Section deleted. Its ${k} note${k > 1 ? 's moved' : ' moved'} to General.` : 'Section deleted.');
+    }
+    case 'approve': return memberUpdate(b, id, { approved: true }, 'Approved.');
+    case 'block': if (!confirmTap(b)) return; return memberUpdate(b, id, { approved: false, role: 'member' }, 'Access removed.');
+    case 'role': return memberUpdate(b, id, { role: b.dataset.role }, b.dataset.role === 'admin' ? 'Now an admin.' : 'Admin removed.');
+  }
+});
+async function memberUpdate(btn, id, patch, ok) {
+  btn.disabled = true;
+  const { error } = await sb.from('profiles').update(patch).eq('id', id);
+  if (error) { btn.disabled = false; return toast(friendlyError(error)); }
+  toast(ok); loadMembers();
+}
+
+document.addEventListener('input', (e) => { if (e.target.id === 'q') { S.q = e.target.value; drawResults(); } });
+$('#lightbox').addEventListener('click', () => ($('#lightbox').hidden = true));
+addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#lightbox').hidden = true; });
+addEventListener('beforeunload', (e) => { if (F?.files?.length || F?.saving) { e.preventDefault(); e.returnValue = ''; } });
+
+start();
