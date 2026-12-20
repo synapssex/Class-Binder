@@ -200,7 +200,7 @@ async function loadAll() {
     sb.from('classes').select('*').order('position').order('name'),
     sb.from('sections').select('*').order('position').order('name'),
     sb.from('notes')
-      .select('id,class_id,section_id,author_id,title,body,body_format,tags,status,pinned,created_at,updated_at,published_at,author:profiles(display_name,avatar_url),attachments(id,mime,size,path)')
+      .select('id,class_id,section_id,author_id,title,body,body_format,tags,status,pinned,created_at,updated_at,published_at,author:profiles!notes_author_id_fkey(display_name,avatar_url),attachments(id,mime,size,path)')
       .order('created_at', { ascending: false }).limit(2000),
     sb.from('settings').select('*').eq('id', 1).maybeSingle(),
     sb.from('events').select('*').order('due_at').limit(500),
@@ -1089,7 +1089,7 @@ async function loadMyRequest() {
 }
 async function loadAdminRequests() {
   const box = $('#adminReqs'); if (!box) return;
-  const { data, error } = await sb.from('admin_requests').select('user_id,reason,created_at,profile:profiles(display_name,avatar_url)').order('created_at');
+  const { data, error } = await sb.from('admin_requests').select('user_id,reason,created_at,profile:profiles!admin_requests_user_id_fkey(display_name,avatar_url)').order('created_at');
   if (!$('#adminReqs') || error || !data?.length) { if (box) box.innerHTML = ''; return; }
   box.innerHTML = `<div class="section-title"><h2>Admin requests</h2><span class="badge">${data.length}</span></div>
     <div class="panel" style="padding:4px 14px">${data.map((r) => `<div class="line-item"><img src="${esc(avatar(r.profile))}" alt="">
@@ -1204,7 +1204,7 @@ function viewChat(roomId, target) {
   if (window.matchMedia('(min-width:760px)').matches) ta.focus();
 }
 async function loadMessages(room) {
-  const { data, error } = await sb.from('messages').select('id,room,author_id,body,created_at,author:profiles(display_name,avatar_url)')
+  const { data, error } = await sb.from('messages').select('id,room,author_id,body,created_at,author:profiles!messages_author_id_fkey(display_name,avatar_url)')
     .eq('room', room).order('created_at', { ascending: false }).limit(100);
   if (chat.room !== room || !$('#msgs')) return;
   if (error) { $('#msgs').innerHTML = `<p class="muted small" style="text-align:center;padding:24px">${esc(friendlyError(error))}</p>`; return; }
