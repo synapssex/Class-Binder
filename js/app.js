@@ -23,7 +23,7 @@ const BUCKET = 'notes';
 
 const S = {
   session: null, me: null, settings: { require_approval: false },
-  classes: [], sections: [], notes: [], loadedAt: 0,
+  classes: [], sections: [], notes: [], events: [], saved: [], loadedAt: 0, lastMsg: {},
   sec: 'all', tag: null, lastClass: null, q: '',
 };
 
@@ -196,20 +196,25 @@ function youtubeLists(body) {
 /* Data                                                                */
 /* ------------------------------------------------------------------ */
 async function loadAll() {
-  const [c, s, n, st] = await Promise.all([
+  const [c, s, n, st, ev, sv] = await Promise.all([
     sb.from('classes').select('*').order('position').order('name'),
     sb.from('sections').select('*').order('position').order('name'),
     sb.from('notes')
       .select('id,class_id,section_id,author_id,title,body,body_format,tags,status,pinned,created_at,updated_at,published_at,author:profiles(display_name,avatar_url),attachments(id,mime,size,path)')
       .order('created_at', { ascending: false }).limit(2000),
     sb.from('settings').select('*').eq('id', 1).maybeSingle(),
+    sb.from('events').select('*').order('due_at').limit(500),
+    sb.from('saved_notes').select('note_id,created_at').order('created_at', { ascending: false }),
   ]);
+
   const err = c.error || s.error || n.error;
   if (err) toast(friendlyError(err));
   S.classes = c.data || S.classes;
   S.sections = s.data || S.sections;
   S.notes = (n.data || S.notes).map((x) => ({ ...x, tags: Array.isArray(x.tags) ? x.tags : [], attachments: x.attachments || [] }));
   if (st.data) S.settings = st.data;
+  if (ev.data) S.events = ev.data;
+  if (sv.data) S.saved = sv.data.map((x) => x.note_id);
   S.loadedAt = Date.now();
 }
 async function signedUrls(paths) {
@@ -279,6 +284,7 @@ async function onSession(session) {
   chrome(true);
   await loadAll();
   render();
+  startBadges();
 }
 
 function viewSetup() {
@@ -386,13 +392,73 @@ function drawResults() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Dates: countdowns                                                   */
+/* ------------------------------------------------------------------ */
+const KINDS = { assignment: 'Assignment', exam: 'Exam', quiz: 'Quiz', presentation: 'Presentation', other: 'Other' };
+function until(t) {
+  const d = new Date(t), now = new Date(), ms = d - now;
+  const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  const dayDiff = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
+  if (ms < 0) return { text: dayDiff === 0 ? 'Earlier today' : `${-dayDiff} day${dayDiff === -1 ? '' : 's'} ago`, cls: 'past' };
+  if (ms < 3600000) return { text: `In ${Math.max(1, Math.round(ms / 60000))} min`, cls: 'now' };
+  if (dayDiff === 0) return { text: `Today ${time}`, cls: 'now' };
+  if (dayDiff === 1) return { text: `Tomorrow ${time}`, cls: 'soon' };
+  if (dayDiff <= 3) return { text: `In ${dayDiff} days`, cls: 'soon' };
+  if (dayDiff <= 14) return { text: `In ${dayDiff} days`, cls: '' };
+  return { text: d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), cls: '' };
+}
+const upcoming = (classId) => S.events.filter((e) => new Date(e.due_at) > Date.now() - 3600000 && (!classId || e.class_id === classId)).sort((a, b) => new Date(a.due_at) - new Date(b.due_at));
+function eventRow(e, showClass = true) {
+  const c = cls(e.class_id), u = until(e.due_at), d = new Date(e.due_at);
+  return `<div class="ev ${u.cls}" style="--c:${colorOf(c)}">
+    <div class="ev-date"><b>${d.getDate()}</b><span>${d.toLocaleDateString(undefined, { month: 'short' })}</span></div>
+    <div class="ev-main"><div class="ev-t">${esc(e.title)}</div>
+      <div class="ev-m"><span class="ev-k">${esc(KINDS[e.kind] || 'Other')}</span>${showClass && c ? `<a href="#/class/${esc(c.id)}/dates">${esc(c.code || c.name)}</a>` : ''}<span>${d.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })}</span></div>
+      ${e.details ? `<div class="ev-d">${linkify(e.details)}</div>` : ''}</div>
+    <div class="ev-r"><span class="ev-cd">${esc(u.text)}</span>${e.created_by === S.me.id || isAdmin() ? `<button class="btn sm ghost danger" data-act="delevent" data-id="${esc(e.id)}" aria-label="Remove ${esc(e.title)}">Remove</button>` : ''}</div></div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* "New" badges: remembered per device                                 */
+/* ------------------------------------------------------------------ */
+const seen = {
+  base() { try { let b = +localStorage.getItem('cb:seen:start'); if (!b) { b = Date.now(); localStorage.setItem('cb:seen:start', b); } return b; } catch { return Date.now(); } },
+  get(k) { try { return Math.max(+localStorage.getItem('cb:seen:' + k) || 0, this.base()); } catch { return Date.now(); } },
+  set(k) { try { localStorage.setItem('cb:seen:' + k, Date.now()); } catch { /* storage off */ } },
+};
+const newInClass = (id) => published().filter((n) => n.class_id === id && n.author_id !== S.me.id && new Date(n.published_at || n.created_at) > seen.get('class:' + id)).length;
+const unreadRooms = () => Object.entries(S.lastMsg).filter(([room, t]) => t > seen.get('chat:' + room)).map(([room]) => room);
+function updateBadges() {
+  const unread = unreadRooms();
+  $$('[data-nav="chat"]').forEach((a) => a.classList.toggle('has-new', unread.length > 0));
+  $$('.rooms button[data-id]').forEach((b) => b.classList.toggle('has-new', unread.includes(b.dataset.id) && b.dataset.id !== chat.room));
+  const hubChat = $('.hub-tabs a[href$="/chat"]');
+  if (hubChat) hubChat.classList.toggle('has-new', unread.includes(S.lastClass) && chat.room !== S.lastClass);
+}
+let badgeSub = null;
+async function startBadges() {
+  const { data } = await sb.from('messages').select('room,created_at,author_id').neq('author_id', S.me.id).order('created_at', { ascending: false }).limit(300);
+  (data || []).forEach((m) => { const t = +new Date(m.created_at); if (!S.lastMsg[m.room] || t > S.lastMsg[m.room]) S.lastMsg[m.room] = t; });
+  updateBadges();
+  if (badgeSub) return;
+  badgeSub = sb.channel('badges').on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, ({ new: m }) => {
+    if (m.author_id === S.me.id) return;
+    S.lastMsg[m.room] = +new Date(m.created_at);
+    if (chat.room === m.room && document.visibilityState === 'visible') seen.set('chat:' + m.room);
+    updateBadges();
+  }).subscribe();
+}
+
+/* ------------------------------------------------------------------ */
 /* Home                                                                */
 /* ------------------------------------------------------------------ */
 function classCard(c) {
-  const n = published().filter((x) => x.class_id === c.id).length, img = coverStyle(c);
+  const n = published().filter((x) => x.class_id === c.id).length, img = coverStyle(c), fresh = newInClass(c.id);
+  const next = upcoming(c.id)[0], nu = next && until(next.due_at);
   return `<a class="class-card has-img" style="--c:${colorOf(c)}" href="#/class/${esc(c.id)}">
-    <span class="cover${img ? '' : ' plain'}" style="${img}"><span class="chip-c">${esc((c.code || c.name).slice(0, 6))}</span></span>
-    <span class="info"><span class="name">${esc(c.name)}</span><span class="sub">${n} note${n === 1 ? '' : 's'}</span></span></a>`;
+    <span class="cover${img ? '' : ' plain'}" style="${img}"><span class="chip-c">${esc((c.code || c.name).slice(0, 6))}</span>${fresh ? `<span class="new-pill">${fresh} new</span>` : ''}</span>
+    <span class="info"><span class="name">${esc(c.name)}</span><span class="sub">${n} note${n === 1 ? '' : 's'}</span>
+      ${next ? `<span class="next ${nu.cls}">${esc(KINDS[next.kind] || 'Due')}: ${esc(nu.text)}</span>` : ''}</span></a>`;
 }
 function viewHome() {
   const drafts = myDrafts().sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
@@ -400,12 +466,21 @@ function viewHome() {
     ${searchBox('Search all notes, tags and classes')}
     <div id="results"></div>
     <div id="whenEmpty">
+      ${comingUpBlock()}
       ${drafts.length ? catRow('Keep writing', drafts) : ''}
+      ${savedNotes().length ? catRow('Saved', savedNotes(), '<a class="more" href="#/me">See all</a>') : ''}
       <section class="nrow"><div class="nrow-h"><h2>Your classes</h2><span class="muted small">Tap a class to see its notes</span></div>
       ${S.classes.length ? `<div class="classes">${S.classes.map(classCard).join('')}</div>`
         : `<div class="empty">${isAdmin() ? 'No classes yet. Add them in <a href="#/admin">Admin</a>.' : 'The admin hasn’t added classes yet.'}</div>`}</section>
     </div>`;
   drawResults(); hydrateThumbs();
+}
+
+const savedNotes = () => S.saved.map((id) => S.notes.find((n) => n.id === id)).filter(Boolean);
+function comingUpBlock(classId) {
+  const list = upcoming(classId).slice(0, classId ? 3 : 5);
+  if (!list.length) return classId ? '' : `<section class="nrow"><div class="nrow-h"><h2>Coming up</h2></div><p class="muted small" style="margin:0">No dates yet. Open a class and use its <strong>Dates</strong> tab to add assignment and exam dates.</p></section>`;
+  return `<section class="nrow"><div class="nrow-h"><h2>Coming up</h2>${classId ? `<a class="more" href="#/class/${esc(classId)}/dates">All dates</a>` : ''}</div><div class="evs">${list.map((e) => eventRow(e, !classId)).join('')}</div></section>`;
 }
 
 /* ---- catalog rows (Netflix-style) ---- */
@@ -460,7 +535,7 @@ function viewSearch() {
 /* ------------------------------------------------------------------ */
 /* Class page                                                          */
 /* ------------------------------------------------------------------ */
-const HUB_TABS = [['home', 'Home'], ['notes', 'Notes'], ['guide', 'Need to know'], ['chat', 'Chat']];
+const HUB_TABS = [['home', 'Home'], ['notes', 'Notes'], ['dates', 'Dates'], ['guide', 'Need to know'], ['chat', 'Chat']];
 function viewClass(c, tab = 'home') {
   if (S.lastClass !== c.id) { S.lastClass = c.id; S.sec = 'all'; S.tag = null; }
   if (!HUB_TABS.some(([k]) => k === tab)) tab = 'home';
@@ -479,14 +554,45 @@ function viewClass(c, tab = 'home') {
     app.innerHTML = shell(c.need_to_know?.trim() ? `<article class="guide prose">${md(c.need_to_know)}</article>` : `<div class="empty">No guide yet.${isAdmin() ? ' Add one in <a href="#/admin">Admin → Classes</a>.' : ''}</div>`);
     return;
   }
-  if (tab === 'notes') { app.innerHTML = shell(classNotes(c)); return; }
-  app.innerHTML = shell(classHome(c)); hydrateThumbs();
+  if (tab === 'dates') { app.innerHTML = shell(classDates(c)); wireDateForm(c); updateBadges(); return; }
+  if (tab === 'notes') { app.innerHTML = shell(classNotes(c)); seen.set('class:' + c.id); updateBadges(); return; }
+  app.innerHTML = shell(classHome(c)); hydrateThumbs(); seen.set('class:' + c.id); updateBadges();
+}
+function classDates(c) {
+  const up = upcoming(c.id), past = S.events.filter((e) => e.class_id === c.id && new Date(e.due_at) <= Date.now() - 3600000).sort((a, b) => new Date(b.due_at) - new Date(a.due_at)).slice(0, 15);
+  const today = new Date(); const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return `<details class="panel add-date"><summary>+ Add a date<span class="chev">›</span></summary><div class="body"><form id="evForm" autocomplete="off">
+      <label for="evT">What is it?</label><input id="evT" maxlength="120" required placeholder="e.g. Lab 3 due, Final exam">
+      <div class="two"><div><label for="evK">Type</label><select id="evK">${Object.entries(KINDS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></div>
+        <div class="two" style="gap:0 8px"><div><label for="evD">Date</label><input id="evD" type="date" required min="${iso(new Date(today - 30 * 86400000))}" value="${iso(new Date(+today + 7 * 86400000))}"></div><div><label for="evH">Time</label><input id="evH" type="time" value="23:59"></div></div></div>
+      <label for="evX">Details (optional)</label><input id="evX" maxlength="500" placeholder="Room, what to bring, link to the brief…">
+      <button class="btn primary" style="margin-top:12px">Add date</button></form></div></details>
+    <h2 style="margin:18px 0 10px">Coming up</h2>
+    ${up.length ? `<div class="evs">${up.map((e) => eventRow(e, false)).join('')}</div>` : '<div class="empty">No upcoming dates. Add the next assignment or exam above so everyone gets the countdown.</div>'}
+    ${past.length ? `<details class="past-evs"><summary>Past dates (${past.length})</summary><div class="evs">${past.map((e) => eventRow(e, false)).join('')}</div></details>` : ''}`;
+}
+function wireDateForm(c) {
+  const f = $('#evForm'); if (!f) return;
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const title = $('#evT').value.trim(), day = $('#evD').value, time = $('#evH').value || '23:59';
+    if (!title || !day) return toast('Add a name and a date.');
+    const due = new Date(`${day}T${time}`);
+    if (isNaN(due)) return toast('That date doesn\'t look right.');
+    const btn = f.querySelector('button'); btn.disabled = true;
+    const { error } = await sb.from('events').insert({ class_id: c.id, title, kind: $('#evK').value, due_at: due.toISOString(), details: $('#evX').value.trim(), created_by: S.me.id });
+    btn.disabled = false;
+    if (error) return toast(friendlyError(error));
+    toast('Date added. Everyone in the class can see the countdown.');
+    await loadAll(); render();
+  };
 }
 function classHome(c) {
   const all = published().filter((n) => n.class_id === c.id).sort(byNew);
   const secs = S.sections.filter((s) => s.class_id === c.id);
   const seeAll = (sec) => `<a class="more" href="#/class/${esc(c.id)}/notes" data-act="seeall" data-sec="${esc(sec)}">See all</a>`;
   let out = '';
+  out += comingUpBlock(c.id);
   if (c.need_to_know?.trim()) {
     const line = c.need_to_know.split('\n').map((l) => l.trim()).find((l) => l && !/^(#|[-*•]|\d+[.)]|\*[^*])/.test(l)) || '';
     const first = plain(line).slice(0, 180);
@@ -539,7 +645,8 @@ function viewNote(n) {
       ${(isHtml(n) ? plainOf(n) : n.body.trim()) ? bodyHtml(n) : '<p class="muted">No written notes. See the attachments below.</p>'}
       ${yt.length || ytl.length ? `<div class="media-h">Video guides</div>${ytl.map((id) => `<div class="video"><iframe src="https://www.youtube-nocookie.com/embed/videoseries?list=${esc(id)}" title="YouTube playlist" loading="lazy" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe><div class="cap">Playlist: use the list button in the player to pick a video</div></div>`).join('')}${yt.map((id) => `<div class="video"><iframe src="https://www.youtube-nocookie.com/embed/${esc(id)}" title="YouTube video" loading="lazy" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></div>`).join('')}` : ''}
       <div id="media">${n.attachments.length ? '<p class="muted small">Loading attachments…</p>' : ''}</div>
-      ${canEdit(n) || isAdmin() ? `<div class="actions">
+      ${n.status === 'published' || canEdit(n) || isAdmin() ? `<div class="actions">
+        ${n.status === 'published' ? `<button class="btn ${S.saved.includes(n.id) ? 'saved' : ''}" data-act="save-note" data-id="${esc(n.id)}" aria-pressed="${S.saved.includes(n.id)}">${S.saved.includes(n.id) ? '★ Saved' : '☆ Save'}</button>` : ''}
         ${canEdit(n) ? `<a class="btn" href="#/edit/${esc(n.id)}">Edit</a>` : ''}
         ${isAdmin() && n.status === 'published' ? `<button class="btn" data-act="pin" data-id="${esc(n.id)}">${n.pinned ? 'Unpin' : 'Pin to top'}</button>` : ''}
         ${canEdit(n) ? `<button class="btn danger" data-act="delnote" data-id="${esc(n.id)}">Delete</button>` : ''}</div>` : ''}
@@ -862,10 +969,14 @@ function viewMe() {
     <div class="themes" role="radiogroup" aria-label="Theme">${THEMES.map(([id, name, bg, sf, ac, mu]) => `<label class="theme-opt" style="--tb:${bg};--ts:${sf};--ta:${ac};--tm:${mu}">
       <input type="radio" name="theme" value="${id}" ${getTheme() === id ? 'checked' : ''}><span class="sw"><i></i><b><span></span><span></span></b></span><span class="nm">${name}</span></label>`).join('')}</div>
     ${isAdmin() ? `<a class="btn block" href="#/admin" style="margin-top:24px">Open admin panel</a>` : '<div id="adminReq" style="margin-top:24px"></div>'}
+    <div class="section-title"><h2>Install the app</h2></div><div id="installBox"></div>
+    <div class="section-title"><h2>Saved notes</h2><span class="muted small">${savedNotes().length}</span></div>
+    ${savedNotes().length ? `<div class="notes">${savedNotes().map((n) => noteRow(n)).join('')}</div>` : '<p class="muted">Tap <strong>☆ Save</strong> on any note to keep it here.</p>'}
     <div class="section-title"><h2>My notes</h2><span class="muted small">${mine.length}</span></div>
     ${mine.length ? `<div class="notes">${mine.map((n) => noteRow(n)).join('')}</div>` : '<p class="muted">You haven’t published anything yet.</p>'}
     <button class="btn block" data-act="signout" style="margin-top:28px">Sign out</button>`;
   if (!isAdmin()) loadMyRequest();
+  drawInstall();
   $('#pfpIn').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) changeAvatar(f); };
   $('.themes').addEventListener('change', (e) => { if (e.target.name === 'theme') { applyTheme(e.target.value); toast(`Theme: ${THEMES.find((t) => t[0] === e.target.value)[1]}`); } });
   $('#meForm').onsubmit = async (e) => {
@@ -940,6 +1051,10 @@ function viewAdmin() {
       <input type="checkbox" id="reqApp" ${S.settings.require_approval ? 'checked' : ''}></label>
     <div id="members" class="panel" style="padding:4px 14px"><p class="muted small">Loading members…</p></div>
 
+    <div class="section-title"><h2>Backup</h2></div>
+    <div class="panel" style="padding:14px"><p class="hint" style="margin-top:0">The free plan doesn't make backups, so download one every few weeks and keep it somewhere safe (like Google Drive).</p>
+      <div class="row"><button class="btn" data-act="backup-json">Download data (.json)</button><button class="btn" data-act="backup-zip">Download everything (.zip)</button></div>
+      <p class="hint" id="backupStat"></p></div>
     <div class="section-title"><h2>All notes</h2><span class="muted small">${pub.length}</span></div>
     <div class="panel" style="padding:4px 14px">${pub.map((n) => `<div class="line-item"><span class="dot" style="--c:${colorOf(cls(n.class_id))}"></span>
       <a class="nm" href="#/note/${esc(n.id)}">${esc(n.title)}</a>
@@ -1072,12 +1187,13 @@ function viewChat(roomId, target) {
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMsg(); } });
   $('#chatForm').onsubmit = (e) => { e.preventDefault(); sendMsg(); };
   loadMessages(room);
+  seen.set('chat:' + room); updateBadges();
   if (!chat.sub) {
     chat.sub = sb.channel('chat-' + room)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `room=eq.${room}` }, async ({ new: m }) => {
         if (chat.room !== m.room || chat.msgs.some((x) => x.id === m.id)) return;
         await loadPerson(m.author_id);
-        chat.msgs.push(m); drawMsgs();
+        chat.msgs.push(m); drawMsgs(); seen.set('chat:' + m.room); updateBadges();
       })
       .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'messages' }, ({ old }) => {
         const i = chat.msgs.findIndex((x) => x.id === old?.id);
@@ -1126,6 +1242,73 @@ async function sendMsg() {
   const { data, error } = await sb.from('messages').insert({ room: chat.room, body, author_id: S.me.id }).select('id,room,author_id,body,created_at').single();
   if (error) { ta.value = body; return toast(friendlyError(error)); }
   if (!chat.msgs.some((x) => x.id === data.id)) { chat.msgs.push(data); drawMsgs(true); }
+}
+
+/* ------------------------------------------------------------------ */
+/* Install as an app                                                   */
+/* ------------------------------------------------------------------ */
+let installEvt = null;
+addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; drawInstall(); });
+addEventListener('appinstalled', () => { installEvt = null; drawInstall(); });
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+function drawInstall() {
+  const box = $('#installBox'); if (!box) return;
+  const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  box.innerHTML = installed ? '<p class="muted" style="margin:0">✓ You\'re using the installed app.</p>'
+    : installEvt ? '<div class="row"><button class="btn primary" data-act="install">Install Class Binder</button><span class="muted small">Adds it to your home screen like a normal app.</span></div>'
+    : ios ? '<p class="muted" style="margin:0">On iPhone: open this site in <strong>Safari</strong>, tap the <strong>Share</strong> button, then <strong>Add to Home Screen</strong>.</p>'
+    : '<p class="muted" style="margin:0">In Chrome or Edge, open the browser menu (⋮) and choose <strong>Install app</strong> or <strong>Add to Home screen</strong>.</p>';
+}
+
+/* ------------------------------------------------------------------ */
+/* Backup (admins): JSON data, or a ZIP with every uploaded file       */
+/* ------------------------------------------------------------------ */
+async function fetchAll(table, cols = '*') {
+  const rows = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await sb.from(table).select(cols).range(from, from + 999);
+    if (error) throw error;
+    rows.push(...data);
+    if (data.length < 1000) return rows;
+  }
+}
+function downloadBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+function loadScript(src) {
+  return new Promise((ok, bad) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = bad; document.head.append(s); });
+}
+async function backup(withFiles, btn) {
+  const stat = $('#backupStat'), say = (t) => { if (stat) stat.textContent = t; };
+  btn.disabled = true;
+  try {
+    say('Collecting data…');
+    const data = { app: 'Class Binder', exported_at: new Date().toISOString(), note: 'Backup made from the Admin page. Drafts that belong to other people are private and not included.' };
+    for (const t of ['classes', 'sections', 'notes', 'attachments', 'events', 'messages', 'settings']) data[t] = await fetchAll(t);
+    data.profiles = await fetchAll('profiles', 'id,display_name,role,approved,created_at');
+    const stamp = new Date().toISOString().slice(0, 10);
+    const json = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    if (!withFiles) { downloadBlob(json, `class-binder-backup-${stamp}.json`); say(`Downloaded: ${data.notes.length} notes, ${data.events.length} dates, ${data.messages.length} messages.`); return; }
+    if (!window.JSZip) { say('Loading the zip tool…'); await loadScript('https://cdn.jsdelivr.net/npm/jszip@3.10.2/dist/jszip.min.js'); }
+    const zip = new window.JSZip();
+    zip.file('data.json', json);
+    const atts = data.attachments;
+    for (let i = 0; i < atts.length; i += 50) {
+      const batch = atts.slice(i, i + 50), urls = await signedUrls(batch.map((a) => a.path));
+      for (const [j, a] of batch.entries()) {
+        say(`Downloading files ${i + j + 1} of ${atts.length}…`);
+        try { const r = await fetch(urls[a.path]); if (r.ok) zip.file('files/' + a.path, await r.blob()); } catch { /* skip a missing file */ }
+      }
+    }
+    say('Packing the zip…');
+    const blob = await zip.generateAsync({ type: 'blob' }, (m) => say(`Packing the zip… ${Math.round(m.percent)}%`));
+    downloadBlob(blob, `class-binder-full-backup-${stamp}.zip`);
+    say(`Downloaded: ${data.notes.length} notes and ${atts.length} files (${mb(blob.size)}).`);
+  } catch (e) { say(''); toast(friendlyError(e)); }
+  finally { btn.disabled = false; }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1223,6 +1406,24 @@ document.addEventListener('click', async (e) => {
     case 'emoji': { const pop = b.nextElementSibling; pop.hidden = !pop.hidden; return; }
     case 'putemoji': { const ta = $('#chatIn'); if (!ta) return; ta.setRangeText(b.dataset.e, ta.selectionStart, ta.selectionEnd, 'end'); ta.focus(); ta.dispatchEvent(new Event('input')); return; }
     case 'room': location.hash = '#/chat/' + id; return;
+    case 'delevent': {
+      if (!confirmTap(b)) return;
+      const { error } = await sb.from('events').delete().eq('id', id);
+      if (error) return toast(friendlyError(error));
+      S.events = S.events.filter((x) => x.id !== id); toast('Date removed.'); return softRender();
+    }
+    case 'save-note': {
+      const on = S.saved.includes(id); b.disabled = true;
+      const { error } = on ? await sb.from('saved_notes').delete().eq('user_id', S.me.id).eq('note_id', id) : await sb.from('saved_notes').insert({ user_id: S.me.id, note_id: id });
+      b.disabled = false;
+      if (error) return toast(friendlyError(error));
+      S.saved = on ? S.saved.filter((x) => x !== id) : [id, ...S.saved];
+      b.classList.toggle('saved', !on); b.textContent = on ? '☆ Save' : '★ Saved'; b.setAttribute('aria-pressed', String(!on));
+      return toast(on ? 'Removed from Saved.' : 'Saved. Find it on your home page and in Me.');
+    }
+    case 'install': { if (!installEvt) return; installEvt.prompt(); const r = await installEvt.userChoice; installEvt = null; if (r.outcome === 'accepted') toast('Installing…'); return drawInstall(); }
+    case 'backup-json': return backup(false, b);
+    case 'backup-zip': return backup(true, b);
     case 'msgtap': chat.sel = chat.sel === +id ? null : +id; return drawMsgs();
     case 'delmsg': {
       const { error } = await sb.from('messages').delete().eq('id', +id);

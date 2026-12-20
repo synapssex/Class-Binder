@@ -406,3 +406,36 @@ html[data-theme=dark] .need .prose :is(h2,h3),html[data-theme=ocean] .need .pros
 .ncard .ytl-ico{position:absolute;left:12px;top:12px;width:42px;height:30px;border-radius:9px;background:#fff;color:#ff0033;display:grid;place-items:center;font-size:14px}
 .ncard .ytl-k{font-size:11.5px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;opacity:.9}
 .ncard .ytl-t{font-weight:800;font-size:16px;line-height:1.2;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+
+/* ---- Dates and countdowns ---- */
+.evs{display:grid;gap:8px}
+.ev{display:grid;grid-template-columns:52px minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 12px;border-radius:var(--radius);background:var(--surface);border-left:5px solid var(--c)}
+.ev-date{display:grid;place-items:center;line-height:1.05;text-align:center;padding:6px 0;border-radius:10px;background:var(--bg)}
+.ev-date b{font-size:20px}.ev-date span{font-size:11.5px;font-weight:700;color:var(--mute);text-transform:uppercase}
+.ev-t{font-weight:700;line-height:1.3}
+.ev-m{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:12.5px;color:var(--mute);margin-top:2px}
+.ev-m a{color:inherit;font-weight:700;text-decoration:none}
+.ev-k{font-weight:700;color:var(--ink)}
+.ev-d{font-size:13.5px;color:var(--mute);margin-top:4px;overflow-wrap:anywhere}
+.ev-r{display:grid;justify-items:end;gap:4px}
+.ev-cd{font-size:13px;font-weight:800;white-space:nowrap;padding:4px 10px;border-radius:99px;background:var(--bg)}
+.ev.soon .ev-cd{background:var(--hl);color:var(--on-hl)}
+.ev.now .ev-cd{background:var(--bad);color:#fff}
+.ev.past{opacity:.6}
+.add-date>summary{color:var(--cx,var(--blue))}
+.past-evs{margin-top:16px}.past-evs>summary{cursor:pointer;font-weight:700;color:var(--mute);margin-bottom:8px}
+.class-card .next{display:block;font-size:12px;font-weight:700;margin-top:4px;color:var(--mute)}
+.class-card .next.soon{color:#b7791f}.class-card .next.now{color:var(--bad)}
+@media (max-width:480px){.ev{grid-template-columns:44px minmax(0,1fr)}.ev-r{grid-column:2;justify-items:start;grid-auto-flow:column;align-items:center}}
+
+/* ---- "New" badges ---- */
+.new-pill{position:absolute;right:10px;top:10px;z-index:1;font-size:11px;font-weight:800;padding:3px 8px;border-radius:99px;background:var(--bad);color:#fff;box-shadow:0 2px 6px rgba(0,0,0,.25)}
+[data-nav="chat"],.rooms button,.hub-tabs a{position:relative}
+.has-new::after{content:"";position:absolute;width:9px;height:9px;border-radius:50%;background:var(--bad);box-shadow:0 0 0 2px var(--bg)}
+.tabbar a.has-new::after{top:8px;left:calc(50% + 8px)}
+.desk-nav a.has-new::after{top:6px;right:2px}
+.rooms button.has-new::after{top:2px;right:2px}
+.hub-tabs a.has-new::after{top:10px;right:-10px}
+
+/* ---- Saved ---- */
+.btn.saved{background:var(--hl);border-color:var(--hl);color:var(--on-hl)}

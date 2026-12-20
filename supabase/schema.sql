@@ -290,3 +290,41 @@ begin
   end if;
   return new;
 end $$;
+
+-- =====================================================================
+-- Deadlines and exam dates (any member can add; author or admin removes)
+-- =====================================================================
+create table if not exists public.events (
+  id uuid primary key default gen_random_uuid(),
+  class_id uuid references public.classes (id) on delete cascade,
+  title text not null check (char_length(btrim(title)) between 1 and 120),
+  kind text not null default 'assignment' check (kind in ('assignment', 'exam', 'quiz', 'presentation', 'other')),
+  due_at timestamptz not null,
+  details text not null default '' check (char_length(details) <= 500),
+  created_by uuid not null default auth.uid() references public.profiles (id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+create index if not exists events_due_idx on public.events (due_at);
+alter table public.events enable row level security;
+create policy "members read dates" on public.events for select to authenticated using (public.is_member());
+create policy "members add dates" on public.events for insert to authenticated
+  with check (public.is_member() and created_by = auth.uid());
+create policy "author or admin edits dates" on public.events for update to authenticated
+  using (created_by = auth.uid() or public.is_admin());
+create policy "author or admin removes dates" on public.events for delete to authenticated
+  using (created_by = auth.uid() or public.is_admin());
+
+-- =====================================================================
+-- Saved notes (each person sees only their own list)
+-- =====================================================================
+create table if not exists public.saved_notes (
+  user_id uuid not null default auth.uid() references public.profiles (id) on delete cascade,
+  note_id uuid not null references public.notes (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (user_id, note_id)
+);
+alter table public.saved_notes enable row level security;
+create policy "see own saved" on public.saved_notes for select to authenticated using (user_id = auth.uid());
+create policy "save for yourself" on public.saved_notes for insert to authenticated
+  with check (user_id = auth.uid() and public.is_member());
+create policy "unsave your own" on public.saved_notes for delete to authenticated using (user_id = auth.uid());
