@@ -96,11 +96,14 @@ function inline(t) {
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
+    .replace(/\[(https:\/\/[^\]\s]+)\]\((?:https?:\/\/)?\)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>')
     .replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
     .replace(/(^|[\s(])(https:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
 }
 function md(src) {
-  const lines = String(src || '').replace(/\r/g, '').split('\n');
+  // A single backtick wrapped around several lines counts as a code block too
+  const text = String(src || '').replace(/\r/g, '').replace(/(^|\n)`(?!`)([^`]*\n[^`]*)`(?=\n|$)/g, '$1```\n$2\n```');
+  const lines = text.split('\n');
   let out = '', list = null, code = null, para = [];
   const flushP = () => { if (para.length) { out += '<p>' + para.map(inline).join('<br>') + '</p>'; para = []; } };
   const flushL = () => { if (list) { out += `</${list}>`; list = null; } };
@@ -113,7 +116,7 @@ function md(src) {
     let m;
     if ((m = line.match(/^(#{1,3})\s+(.*)/))) { flushP(); flushL(); const tag = m[1].length === 1 ? 'h2' : 'h3'; out += `<${tag}>${inline(m[2])}</${tag}>`; continue; }
     if ((m = line.match(/^>\s?(.*)/))) { flushP(); flushL(); out += `<blockquote>${inline(m[1])}</blockquote>`; continue; }
-    if ((m = line.match(/^\s*[-*•]\s+(.*)/))) { flushP(); if (list !== 'ul') { flushL(); out += '<ul>'; list = 'ul'; } out += `<li>${inline(m[1])}</li>`; continue; }
+    if ((m = line.match(/^\s*[-*•](?:\s+(.*)|\s*$)/))) { flushP(); if (!(m[1] || '').trim()) continue; if (list !== 'ul') { flushL(); out += '<ul>'; list = 'ul'; } out += `<li>${inline(m[1])}</li>`; continue; }
     if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) { flushP(); if (list !== 'ol') { flushL(); out += '<ol>'; list = 'ol'; } out += `<li>${inline(m[1])}</li>`; continue; }
     if (!line.trim()) { flushP(); flushL(); continue; }
     flushL(); para.push(line);
@@ -601,7 +604,7 @@ function formatText(kind) {
   let insert, start = s, end = e;
   if (kind === 'bold') insert = `**${sel || 'bold text'}**`;
   else if (kind === 'code') insert = sel.includes('\n') ? '```\n' + sel + '\n```' : '`' + (sel || 'code') + '`';
-  else if (kind === 'link') insert = `[${sel || 'link text'}](https://)`;
+  else if (kind === 'link') insert = /^https:\/\//.test(sel.trim()) ? sel.trim() : `[${sel || 'link text'}](https://)`;
   else {
     const prefix = kind === 'h' ? '## ' : kind === 'ul' ? '- ' : '1. ';
     start = lineStart; const block = ta.value.slice(lineStart, e) || '';
