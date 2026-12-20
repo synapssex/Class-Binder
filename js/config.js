@@ -12,6 +12,6 @@ export const SITE_NAME = 'Class Binder';
 export const TAGLINE = 'Notes, past papers and video guides for every class — shared by the class.';
 
 // Show the "Sign in with Google" button (turn on Google in Supabase first, README step 4)
-export const GOOGLE_LOGIN = true;
+export const GOOGLE_LOGIN = false;
 // Also allow sign-in with an emailed link (works without any Google setup)
 export const EMAIL_LOGIN = true;
