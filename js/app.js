@@ -61,6 +61,8 @@ function initials(name) {
   return 'data:image/svg+xml,' + encodeURIComponent(svg);
 }
 const avatar = (p) => safeUrl(p?.avatar_url) || initials(p?.display_name);
+const imgUrl = (u) => (/^https:\/\/[\w.\-~:/?&=%+#]+$/.test(String(u || '')) ? String(u) : '');
+const coverStyle = (c) => (imgUrl(c?.image_url) ? `background-image:url(&quot;${esc(imgUrl(c.image_url).replace(/w=\d+/, 'w=700'))}&quot;)` : '');
 
 function toast(msg) {
   const t = $('#toast');
@@ -383,10 +385,10 @@ function viewHome() {
   const pub = published();
   const cards = S.classes.map((c) => {
     const n = pub.filter((x) => x.class_id === c.id).length;
-    return `<a class="class-card" style="--c:${colorOf(c)}" href="#/class/${esc(c.id)}">
-      <span class="chip-c">${esc((c.code || c.name).slice(0, 5))}</span>
-      <span><span class="name">${esc(c.name)}</span><div class="sub">${n} note${n === 1 ? '' : 's'}</div></span>
-      <span class="arrow" aria-hidden="true">›</span></a>`;
+    const img = coverStyle(c);
+    return `<a class="class-card has-img" style="--c:${colorOf(c)}" href="#/class/${esc(c.id)}">
+      <span class="cover${img ? '' : ' plain'}" style="${img}"><span class="chip-c">${esc((c.code || c.name).slice(0, 6))}</span></span>
+      <span class="info"><span class="name">${esc(c.name)}</span><span class="sub">${n} note${n === 1 ? '' : 's'}</span></span></a>`;
   }).join('');
   const drafts = myDrafts().length;
   app.innerHTML = `<div class="page-head"><h1>Hey ${esc(firstName(S.me.display_name) || 'there')}</h1><p>${esc(CFG.TAGLINE)}</p></div>
@@ -423,8 +425,11 @@ function viewClass(c) {
   if (S.tag) list = list.filter((n) => n.tags.includes(S.tag));
   list = [...list].sort((a, b) => (b.pinned - a.pinned) || (new Date(b.published_at || b.created_at) - new Date(a.published_at || a.created_at)));
   app.innerHTML = `<a class="back" href="#/">‹ All classes</a>
-    <div class="class-hero" style="--c:${colorOf(c)}">${c.code ? `<div class="code">${esc(c.code)}</div>` : ''}<h1>${esc(c.name)}</h1>
-      ${c.description ? `<p>${esc(c.description)}</p>` : ''}<a class="btn" href="#/new/${esc(c.id)}">+ Add a note</a></div>
+    <div class="class-hero${imgUrl(c.image_url) ? ' has-img' : ''}" style="--c:${colorOf(c)};${imgUrl(c.image_url) ? `--img:url(&quot;${esc(imgUrl(c.image_url))}&quot;)` : ''}">
+      ${c.code ? `<div class="code">${esc(c.code)}</div>` : ''}<h1>${esc(c.name)}</h1>
+      ${c.description ? `<p>${esc(c.description)}</p>` : ''}<a class="btn" href="#/new/${esc(c.id)}">+ Add a note</a>
+      ${/pexels\.com/.test(c.image_url || '') ? '<span class="credit">Photo: Pexels</span>' : ''}</div>
+    ${c.need_to_know?.trim() ? `<details class="need" style="--c:${colorOf(c)}" ${S.needOpen?.[c.id] === false ? '' : 'open'} data-need="${esc(c.id)}"><summary><span>Need to know</span><span class="chev">›</span></summary><div class="prose">${md(c.need_to_know)}</div></details>` : ''}
     <div class="tabs" role="tablist">
       <button class="${S.sec === 'all' ? 'on' : ''}" data-act="sec" data-id="all">All · ${all.length}</button>
       ${secs.map((s) => `<button class="${S.sec === s.id ? 'on' : ''}" data-act="sec" data-id="${esc(s.id)}">${esc(s.name)} · ${all.filter((n) => n.section_id === s.id).length}</button>`).join('')}
@@ -432,6 +437,8 @@ function viewClass(c) {
     ${tags.length ? `<div class="tags">${tags.map((t) => `<button class="tag ${S.tag === t ? 'on' : ''}" data-act="tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : '<div style="height:12px"></div>'}
     ${list.length ? `<div class="notes" style="--c:${colorOf(c)}">${list.map((n) => noteRow(n, false)).join('')}</div>`
       : `<div class="empty">Nothing here yet. <a href="#/new/${esc(c.id)}">Share the first note.</a></div>`}`;
+  const nd = $('details.need');
+  if (nd) nd.addEventListener('toggle', () => { S.needOpen = { ...(S.needOpen || {}), [c.id]: nd.open }; });
 }
 
 /* ------------------------------------------------------------------ */
@@ -855,6 +862,10 @@ function adminClass(c) {
   return `<details class="panel" style="--c:${colorOf(c)}" data-cid="${id}"><summary><span class="sw"></span>${esc(c.code ? c.code + ' — ' : '')}${esc(c.name)}<span class="chev">›</span></summary><div class="body">
     <div class="two"><div><label>Name</label><input data-f="name" value="${esc(c.name)}"></div><div><label>Course code</label><input data-f="code" value="${esc(c.code || '')}"></div></div>
     <label>Description</label><input data-f="description" value="${esc(c.description || '')}">
+    <label>Photo link</label><input data-f="image_url" inputmode="url" placeholder="https://images.pexels.com/…" value="${esc(c.image_url || '')}">
+    <p class="hint">Use a free photo from pexels.com or unsplash.com. Right-click the photo, copy the image address and paste it here.</p>
+    <label>Need to know</label><textarea data-f="need_to_know" style="min-height:180px" placeholder="## What it's about&#10;…">${esc(c.need_to_know || '')}</textarea>
+    <p class="hint">Use ## for headings, - for bullets, **bold**.</p>
     <div class="two"><div><label>Order on home page</label><input data-f="position" type="number" inputmode="numeric" value="${Number(c.position) || 0}"></div>
       <div><label>Colour</label><div class="swatches">${COLORS.map((k) => `<label style="--c:${k}"><input type="radio" name="col-${id}" value="${k}" ${colorOf(c) === k ? 'checked' : ''}><span></span></label>`).join('')}</div></div></div>
     <div class="row" style="margin-top:14px"><button class="btn primary sm" data-act="saveclass" data-id="${id}">Save class</button><button class="btn sm ghost danger" data-act="delclass" data-id="${id}">Delete class</button></div>
@@ -1024,7 +1035,9 @@ document.addEventListener('click', async (e) => {
     case 'saveclass': {
       const p = b.closest('[data-cid]'); const g = (f) => p.querySelector(`[data-f="${f}"]`).value.trim();
       const color = p.querySelector('input[type=radio]:checked')?.value || COLORS[0];
-      return run(async () => { const { error } = await sb.from('classes').update({ name: g('name') || 'Untitled class', code: g('code'), description: g('description'), position: Number(g('position')) || 0, color }).eq('id', id); if (error) throw error; }, 'Class saved.');
+      const image = g('image_url');
+      if (image && !imgUrl(image)) return toast('The photo link must start with https:// and be a plain image address.');
+      return run(async () => { const { error } = await sb.from('classes').update({ name: g('name') || 'Untitled class', code: g('code'), description: g('description'), image_url: image || null, need_to_know: p.querySelector('[data-f="need_to_know"]').value, position: Number(g('position')) || 0, color }).eq('id', id); if (error) throw error; }, 'Class saved.');
     }
     case 'delclass': {
       const k = S.notes.filter((n) => n.class_id === id).length;

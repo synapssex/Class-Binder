@@ -288,3 +288,32 @@ html[data-theme=sunset]{color-scheme:light;--bg:#fff8f3;--surface:#fdeadb;--ink:
 .chat form{display:flex;gap:8px;padding-top:10px;border-top:1px solid var(--line);flex:none}
 .chat form textarea{min-height:46px;max-height:140px;resize:none;flex:1;line-height:1.4;padding:12px 14px;border-radius:22px}
 .chat form .btn{border-radius:22px;align-self:flex-end}
+
+/* ---- Class photos and course guides ---- */
+.classes:has(.has-img){grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+@media (min-width:760px){.classes:has(.has-img){grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}}
+@media (min-width:1000px){.classes:has(.has-img){grid-template-columns:repeat(4,minmax(0,1fr))}}
+.class-card.has-img{flex-direction:column;align-items:stretch;gap:0;padding:0;overflow:hidden}
+.class-card .cover{position:relative;display:block;aspect-ratio:16/10;background:var(--c) center/cover no-repeat}
+.class-card .cover::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,transparent 45%,rgba(0,0,0,.45))}
+.class-card .cover .chip-c{position:absolute;left:10px;bottom:10px;z-index:1;width:auto;height:auto;padding:4px 9px;border-radius:8px;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+.class-card.has-img .info{display:block;padding:10px 12px 12px;border-top:4px solid var(--c)}
+.class-card.has-img .name{display:block;font-size:15px}
+.class-card.has-img .sub{display:block}
+.class-hero.has-img{position:relative;min-height:220px;display:flex;flex-direction:column;justify-content:flex-end;background:linear-gradient(90deg,var(--c) 0%,color-mix(in srgb,var(--c) 82%,transparent) 45%,color-mix(in srgb,var(--c) 25%,transparent) 100%),var(--img) center/cover no-repeat}
+.class-hero.has-img h1,.class-hero.has-img p,.class-hero.has-img .code{text-shadow:0 1px 8px rgba(0,0,0,.35);max-width:60ch}
+.class-hero .btn{align-self:flex-start}
+.class-hero .credit{position:absolute;right:10px;bottom:8px;font-size:11px;opacity:.75}
+.need{border:1px solid var(--line);border-left:5px solid var(--c);border-radius:var(--radius);margin:0 0 16px;background:var(--bg)}
+.need>summary{list-style:none;display:flex;align-items:center;padding:14px 16px;cursor:pointer;font-weight:800;font-size:17px}
+.need>summary::-webkit-details-marker{display:none}
+.need>summary .chev{margin-left:auto;color:var(--mute);transition:transform .15s}
+.need[open]>summary .chev{transform:rotate(90deg)}
+.need .prose{padding:0 16px 14px;font-size:15.5px}
+.need .prose h2,.need .prose h3{font-size:16px;margin:16px 0 6px;color:var(--c)}
+html[data-theme=dark] .need .prose :is(h2,h3),html[data-theme=ocean] .need .prose :is(h2,h3),html[data-theme=grape] .need .prose :is(h2,h3){color:var(--ink)}
+@media (prefers-color-scheme:dark){html:not([data-theme]) .need .prose :is(h2,h3){color:var(--ink)}}
+.need .prose ul,.need .prose ol{margin:4px 0}
+.need .prose em{color:var(--mute);font-size:14px}
+.class-card .cover.plain{background:linear-gradient(135deg,var(--c),color-mix(in srgb,var(--c) 60%,#000))}
+.class-card .cover.plain::after{display:none}
