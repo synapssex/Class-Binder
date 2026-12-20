@@ -1,0 +1,19 @@
+# Free Supabase projects pause after 7 days with no activity.
+# This pings the database every 3 days so the binder stays awake over school breaks.
+# Uses the same public URL and key as js/config.js (both are safe to be public).
+name: Keep Supabase awake
+
+on:
+  schedule:
+    - cron: '17 13 */3 * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping the database
+        run: |
+          curl -fsS "https://rnfyzbqubvdvruzqsphm.supabase.co/rest/v1/settings?select=id&limit=1" \
+            -H "apikey: sb_publishable_407VP-Vrw88ke1CL7GH1mQ_QsHDCSDc" -o /dev/null
+          echo "Supabase pinged."

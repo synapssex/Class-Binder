@@ -4,7 +4,7 @@
 // and the database's security rules decide who can see or change anything.
 // =====================================================================
 
-export const SUPABASE_URL = 'https://rnfyzbqubvdvruzqsphm.supabase.co/rest/v1/';
+export const SUPABASE_URL = 'https://rnfyzbqubvdvruzqsphm.supabase.co';
 export const SUPABASE_ANON_KEY = 'sb_publishable_407VP-Vrw88ke1CL7GH1mQ_QsHDCSDc';
 
 // Shown in the header and on the sign-in page
