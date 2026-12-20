@@ -318,6 +318,8 @@ function render() {
   $$('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === (v === 'class' || v === 'note' ? 'home' : v)));
   $$('.admin-only').forEach((el) => (el.hidden = !isAdmin()));
   if (v !== 'new' && v !== 'edit') F = null;
+  if (v !== 'chat') stopChat();
+  if (v === 'chat') return viewChat(id);
   if (v === 'class') return cls(id) ? viewClass(cls(id)) : viewMissing();
   if (v === 'note') { const n = S.notes.find((x) => x.id === id); return n ? viewNote(n) : viewMissing(); }
   if (v === 'new') return viewEditor(null, id);
@@ -760,11 +762,15 @@ function viewMe() {
   app.innerHTML = `<div class="page-head row" style="gap:14px"><img src="${esc(avatar(S.me))}" alt="" style="width:56px;height:56px;border-radius:50%;object-fit:cover">
       <div><h1 style="font-size:24px">${esc(S.me.display_name || 'You')}</h1><div class="muted small">${esc(S.session.user.email || '')} · ${isAdmin() ? 'Admin' : 'Member'}</div></div></div>
     <form id="meForm"><label for="dn">Name classmates see</label><div class="row"><input id="dn" class="grow" style="flex:1 1 200px" maxlength="60" value="${esc(S.me.display_name || '')}"><button class="btn">Save</button></div></form>
-    ${isAdmin() ? `<a class="btn block" href="#/admin" style="margin-top:20px">Open admin panel</a>` : '<div id="adminReq" style="margin-top:20px"></div>'}
+    <div class="section-title"><h2>Theme</h2><span class="muted small">Saved on this device</span></div>
+    <div class="themes" role="radiogroup" aria-label="Theme">${THEMES.map(([id, name, bg, sf, ac, mu]) => `<label class="theme-opt" style="--tb:${bg};--ts:${sf};--ta:${ac};--tm:${mu}">
+      <input type="radio" name="theme" value="${id}" ${getTheme() === id ? 'checked' : ''}><span class="sw"><i></i><b><span></span><span></span></b></span><span class="nm">${name}</span></label>`).join('')}</div>
+    ${isAdmin() ? `<a class="btn block" href="#/admin" style="margin-top:24px">Open admin panel</a>` : '<div id="adminReq" style="margin-top:24px"></div>'}
     <div class="section-title"><h2>My notes</h2><span class="muted small">${mine.length}</span></div>
     ${mine.length ? `<div class="notes">${mine.map((n) => noteRow(n)).join('')}</div>` : '<p class="muted">You haven’t published anything yet.</p>'}
     <button class="btn block" data-act="signout" style="margin-top:28px">Sign out</button>`;
   if (!isAdmin()) loadMyRequest();
+  $('.themes').addEventListener('change', (e) => { if (e.target.name === 'theme') { applyTheme(e.target.value); toast(`Theme: ${THEMES.find((t) => t[0] === e.target.value)[1]}`); } });
   $('#meForm').onsubmit = async (e) => {
     e.preventDefault();
     const name = $('#dn').value.trim(); if (!name) return;
@@ -872,6 +878,117 @@ async function loadMembers() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Themes                                                              */
+/* ------------------------------------------------------------------ */
+// [id, name, background, surface, accent, muted] (the last four only draw the little preview)
+const THEMES = [
+  ['system', 'System', 'linear-gradient(90deg,#ffffff 50%,#0e1019 50%)', 'linear-gradient(90deg,#f4f5f8 50%,#171a26 50%)', '#2346d6', '#9aa0b4'],
+  ['light', 'Light', '#ffffff', '#f4f5f8', '#2346d6', '#c9ccd6'],
+  ['dark', 'Dark', '#0e1019', '#171a26', '#8ea2ff', '#3a3f55'],
+  ['ocean', 'Ocean', '#0a1922', '#112837', '#3cc6e6', '#2b5167'],
+  ['grape', 'Grape', '#140f1e', '#201930', '#b68dff', '#43385e'],
+  ['forest', 'Forest', '#f5f9f3', '#e5efe1', '#2b7a3d', '#b9cdb1'],
+  ['sunset', 'Sunset', '#fff8f3', '#fdeadb', '#d9480f', '#ecc3a6'],
+];
+function getTheme() { try { return localStorage.getItem('cb:theme') || 'system'; } catch { return 'system'; } }
+function applyTheme(t) {
+  if (!THEMES.some((x) => x[0] === t)) t = 'system';
+  try { localStorage.setItem('cb:theme', t); } catch { /* storage off */ }
+  if (t === 'system') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', bg || '#2346d6');
+}
+applyTheme(getTheme());
+
+/* ------------------------------------------------------------------ */
+/* Group chat: General + one room per class, live via Supabase Realtime */
+/* ------------------------------------------------------------------ */
+const chat = { sub: null, room: null, msgs: [], people: {}, sel: null, last: 0 };
+const chatRooms = () => [{ id: 'general', name: 'General' }, ...S.classes.map((c) => ({ id: c.id, name: c.code || c.name }))];
+function stopChat() { if (chat.sub) { sb.removeChannel(chat.sub); chat.sub = null; } chat.room = null; }
+function linkify(t) {
+  return esc(t).replace(/(^|[\s(])(https:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>').replace(/\n/g, '<br>');
+}
+async function loadPerson(id) {
+  if (chat.people[id]) return;
+  const { data } = await sb.from('profiles').select('id,display_name,avatar_url').eq('id', id).maybeSingle();
+  chat.people[id] = data || { display_name: 'A classmate' };
+}
+function viewChat(roomId) {
+  const rooms = chatRooms();
+  const room = rooms.some((r) => r.id === roomId) ? roomId : 'general';
+  const rname = rooms.find((r) => r.id === room).name;
+  if (chat.room !== room) stopChat();
+  chat.room = room; chat.sel = null;
+  chat.people[S.me.id] = { display_name: S.me.display_name, avatar_url: S.me.avatar_url };
+  app.innerHTML = `<div class="chat">
+    <div class="rooms" role="tablist" aria-label="Chat rooms">${rooms.map((r) => `<button class="${r.id === room ? 'on' : ''}" data-act="room" data-id="${esc(r.id)}">${r.id === 'general' ? '# ' : ''}${esc(r.name)}</button>`).join('')}</div>
+    <div class="msgs" id="msgs" aria-live="polite"><p class="muted small" style="text-align:center;padding:24px">Loading messages…</p></div>
+    <form id="chatForm" autocomplete="off"><textarea id="chatIn" rows="1" maxlength="1000" placeholder="Message ${esc(rname)}" aria-label="Message"></textarea><button class="btn primary">Send</button></form>
+  </div>`;
+  const ta = $('#chatIn');
+  const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(140, ta.scrollHeight) + 'px'; };
+  ta.addEventListener('input', grow);
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMsg(); } });
+  $('#chatForm').onsubmit = (e) => { e.preventDefault(); sendMsg(); };
+  loadMessages(room);
+  if (!chat.sub) {
+    chat.sub = sb.channel('chat-' + room)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `room=eq.${room}` }, async ({ new: m }) => {
+        if (chat.room !== m.room || chat.msgs.some((x) => x.id === m.id)) return;
+        await loadPerson(m.author_id);
+        chat.msgs.push(m); drawMsgs();
+      })
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'messages' }, ({ old }) => {
+        const i = chat.msgs.findIndex((x) => x.id === old?.id);
+        if (i >= 0) { chat.msgs.splice(i, 1); drawMsgs(); }
+      })
+      .subscribe();
+  }
+  if (window.matchMedia('(min-width:760px)').matches) ta.focus();
+}
+async function loadMessages(room) {
+  const { data, error } = await sb.from('messages').select('id,room,author_id,body,created_at,author:profiles(display_name,avatar_url)')
+    .eq('room', room).order('created_at', { ascending: false }).limit(100);
+  if (chat.room !== room || !$('#msgs')) return;
+  if (error) { $('#msgs').innerHTML = `<p class="muted small" style="text-align:center;padding:24px">${esc(friendlyError(error))}</p>`; return; }
+  (data || []).forEach((m) => { if (m.author) chat.people[m.author_id] = m.author; });
+  chat.msgs = (data || []).reverse();
+  drawMsgs(true);
+}
+function drawMsgs(toBottom) {
+  const box = $('#msgs'); if (!box) return;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+  if (!chat.msgs.length) { box.innerHTML = `<div class="empty" style="margin:auto">No messages yet. Say hi 👋</div>`; return; }
+  let out = '', prev = null, prevDay = '';
+  for (const m of chat.msgs) {
+    const d = new Date(m.created_at), day = d.toDateString();
+    if (day !== prevDay) { out += `<div class="day">${d.toDateString() === new Date().toDateString() ? 'Today' : d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</div>`; prev = null; prevDay = day; }
+    const p = chat.people[m.author_id] || {}, mine = m.author_id === S.me.id;
+    const cont = prev && prev.author_id === m.author_id && d - new Date(prev.created_at) < 5 * 60000;
+    const canDel = mine || isAdmin();
+    out += `<div class="msg${mine ? ' mine' : ''}${cont ? ' cont' : ''}"><img src="${esc(avatar(p))}" alt="">
+      <div><div class="bub" ${canDel ? `data-act="msgtap" data-id="${m.id}" role="button" tabindex="0"` : ''}>${mine ? '' : `<div class="who">${esc(p.display_name || 'A classmate')}</div>`}${linkify(m.body)}
+        <div class="tm">${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</div></div>
+        ${chat.sel === m.id ? `<button class="del" data-act="delmsg" data-id="${m.id}">Delete message</button>` : ''}</div></div>`;
+    prev = m;
+  }
+  box.innerHTML = out;
+  if (toBottom || nearBottom) box.scrollTop = box.scrollHeight;
+}
+async function sendMsg() {
+  const ta = $('#chatIn'); if (!ta) return;
+  const body = ta.value.trim();
+  if (!body) return;
+  if (Date.now() - chat.last < 600) return; // stop accidental double-sends
+  chat.last = Date.now();
+  ta.value = ''; ta.style.height = 'auto';
+  const { data, error } = await sb.from('messages').insert({ room: chat.room, body, author_id: S.me.id }).select('id,room,author_id,body,created_at').single();
+  if (error) { ta.value = body; return toast(friendlyError(error)); }
+  if (!chat.msgs.some((x) => x.id === data.id)) { chat.msgs.push(data); drawMsgs(true); }
+}
+
+/* ------------------------------------------------------------------ */
 /* One click handler for everything                                    */
 /* ------------------------------------------------------------------ */
 document.addEventListener('click', async (e) => {
@@ -952,6 +1069,13 @@ document.addEventListener('click', async (e) => {
       const { error } = await sb.from('admin_requests').delete().eq('user_id', id);
       if (error) return toast(friendlyError(error));
       toast('Request declined.'); return loadAdminRequests();
+    }
+    case 'room': location.hash = '#/chat/' + id; return;
+    case 'msgtap': chat.sel = chat.sel === +id ? null : +id; return drawMsgs();
+    case 'delmsg': {
+      const { error } = await sb.from('messages').delete().eq('id', +id);
+      if (error) return toast(friendlyError(error));
+      chat.msgs = chat.msgs.filter((m) => m.id !== +id); chat.sel = null; drawMsgs(); return;
     }
     case 'approve': return memberUpdate(b, id, { approved: true }, 'Approved.');
     case 'block': if (!confirmTap(b)) return; return memberUpdate(b, id, { approved: false, role: 'member' }, 'Access removed.');

@@ -242,3 +242,23 @@ language sql stable security definer set search_path = public as $$
   select case when public.is_member() then coalesce(sum(size), 0)::bigint else 0 end from public.attachments;
 $$;
 grant execute on function public.storage_used() to authenticated;
+
+-- =====================================================================
+-- Group chat: a General room plus one room per class, live updates
+-- =====================================================================
+create table if not exists public.messages (
+  id bigint generated always as identity primary key,
+  room text not null default 'general' check (char_length(room) <= 64),
+  author_id uuid not null default auth.uid() references public.profiles (id) on delete cascade,
+  body text not null check (char_length(btrim(body)) between 1 and 1000),
+  created_at timestamptz not null default now()
+);
+create index if not exists messages_room_idx on public.messages (room, created_at desc);
+alter table public.messages enable row level security;
+create policy "members read chat" on public.messages for select to authenticated using (public.is_member());
+create policy "members send as themselves" on public.messages for insert to authenticated
+  with check (public.is_member() and author_id = auth.uid());
+create policy "delete own message or admin" on public.messages for delete to authenticated
+  using (author_id = auth.uid() or public.is_admin());
+-- Send new and deleted messages to open chat windows instantly
+alter publication supabase_realtime add table public.messages;
