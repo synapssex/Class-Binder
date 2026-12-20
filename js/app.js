@@ -237,7 +237,7 @@ function viewAuth() {
       ${CFG.EMAIL_LOGIN ? `<form id="emailForm"><label for="em" style="margin-top:0">Email</label><input id="em" type="email" required autocomplete="email" placeholder="you@example.com">
         <button class="btn primary block" style="margin-top:10px">Email me a sign-in link</button></form>` : ''}
     </div>
-    <p class="small" style="margin-top:22px">Only signed-in classmates can see the notes.</p></div>`;
+    <p class="small" style="margin-top:22px">Only signed-in classmates can see the notes. <a href="privacy.html">Privacy</a></p></div>`;
   const f = $('#emailForm');
   if (f) f.onsubmit = async (e) => {
     e.preventDefault();
