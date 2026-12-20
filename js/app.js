@@ -185,6 +185,12 @@ function youtubeIds(body) {
   let m; while ((m = re.exec(String(body || '')))) ids.add(m[1]);
   return [...ids];
 }
+// YouTube playlist links (youtube.com/playlist?list=… or a watch link with &list=)
+function youtubeLists(body) {
+  const ids = new Set(), re = /youtube\.com\/(?:playlist|watch|embed\/videoseries)\?[^\s"'<]*?\blist=([\w-]{10,})/g;
+  let m; while ((m = re.exec(String(body || '')))) ids.add(m[1]);
+  return [...ids];
+}
 
 /* ------------------------------------------------------------------ */
 /* Data                                                                */
@@ -348,7 +354,8 @@ function viewMissing() {
 function noteRow(n, showClass = true) {
   const c = cls(n.class_id), s = sec(n.section_id), a = n.attachments || [];
   const counts = ['image', 'video', 'file'].map((k) => { const x = a.filter((t) => kind(t.mime) === k).length; return x ? `${x} ${k}${x > 1 ? 's' : ''}` : ''; }).filter(Boolean);
-  const yt = youtubeIds(n.body).length;
+  const yt = youtubeIds(n.body).length, ytl = youtubeLists(n.body).length;
+  if (ytl) counts.push(`${ytl} playlist${ytl > 1 ? 's' : ''}`);
   if (yt) counts.push(`${yt} video link${yt > 1 ? 's' : ''}`);
   return `<a class="note-row" style="--c:${colorOf(c)}" href="#/note/${esc(n.id)}">
     <div class="t">${n.status === 'draft' ? '<span class="badge draft">Draft</span> ' : ''}${n.pinned ? '<span class="badge">Pinned</span> ' : ''}${esc(n.title)}</div>
@@ -402,11 +409,12 @@ function viewHome() {
 }
 
 /* ---- catalog rows (Netflix-style) ---- */
-const hasVideo = (n) => youtubeIds(n.body).length > 0 || n.attachments.some((a) => kind(a.mime) === 'video');
+const hasVideo = (n) => youtubeIds(n.body).length > 0 || youtubeLists(n.body).length > 0 || n.attachments.some((a) => kind(a.mime) === 'video');
 const byNew = (a, b) => new Date(b.published_at || b.created_at) - new Date(a.published_at || a.created_at);
 function thumbOf(n) {
   const yt = youtubeIds(n.body)[0];
   if (yt) return { src: `https://i.ytimg.com/vi/${yt}/mqdefault.jpg`, video: true };
+  if (youtubeLists(n.body).length) return { playlist: true };
   const img = n.attachments.find((a) => kind(a.mime) === 'image');
   const video = n.attachments.some((a) => kind(a.mime) === 'video');
   if (img) { const c = S.thumbs?.[img.path]; return { src: c && Date.now() - c.at < 50 * 60000 ? c.url : '', path: img.path, video }; }
@@ -415,8 +423,8 @@ function thumbOf(n) {
 function noteCard(n) {
   const c = cls(n.class_id), t = thumbOf(n);
   return `<a class="ncard" href="#/note/${esc(n.id)}" style="--c:${colorOf(c)}">
-    <span class="thumb">${t.src ? `<img src="${esc(t.src)}" alt="" loading="lazy">` : t.path ? `<img data-thumb="${esc(t.path)}" alt="" loading="lazy">` : `<span class="tt">${esc(n.title)}</span>`}
-      ${t.video ? '<span class="play" aria-label="Has video">▶</span>' : ''}${n.status === 'draft' ? '<span class="pinb draft">Draft</span>' : n.pinned ? '<span class="pinb">Pinned</span>' : ''}
+    <span class="thumb${t.playlist ? ' ytlist' : ''}">${t.playlist ? `<span class="ytl"><span class="ytl-ico">▶</span><span class="ytl-k">YouTube playlist</span><span class="ytl-t">${esc(n.title)}</span></span>` : t.src ? `<img src="${esc(t.src)}" alt="" loading="lazy">` : t.path ? `<img data-thumb="${esc(t.path)}" alt="" loading="lazy">` : `<span class="tt">${esc(n.title)}</span>`}
+      ${t.video && !t.playlist ? '<span class="play" aria-label="Has video">▶</span>' : ''}${n.status === 'draft' ? '<span class="pinb draft">Draft</span>' : n.pinned ? '<span class="pinb">Pinned</span>' : ''}
       <span class="code">${esc(c?.code || '')}</span></span>
     <span class="nc-t">${esc(n.title)}</span>
     <span class="nc-m">${esc(authorName(n))} · ${when(n.status === 'draft' ? n.updated_at : n.published_at || n.created_at)}</span></a>`;
@@ -521,7 +529,7 @@ function classNotes(c) {
 /* Note page                                                           */
 /* ------------------------------------------------------------------ */
 function viewNote(n) {
-  const c = cls(n.class_id), s = sec(n.section_id), yt = youtubeIds(n.body);
+  const c = cls(n.class_id), s = sec(n.section_id), yt = youtubeIds(n.body), ytl = youtubeLists(n.body);
   app.innerHTML = `<a class="back" href="${c ? '#/class/' + esc(c.id) : '#/'}">‹ ${esc(c?.name || 'Classes')}</a>
     <article style="--c:${colorOf(c)}">
       <div class="muted small"><span class="dot"></span>${esc(c?.code || '')}${s ? ' · ' + esc(s.name) : ''}</div>
@@ -529,7 +537,7 @@ function viewNote(n) {
       <div class="note-meta"><img src="${esc(avatar(n.author))}" alt=""><span><strong style="color:var(--ink)">${esc(authorName(n))}</strong> · ${when(n.published_at || n.created_at)}${n.status === 'draft' ? ' · <span class="badge draft">Draft — only you can see this</span>' : ''}${n.pinned ? ' · <span class="badge">Pinned</span>' : ''}</span></div>
       ${n.tags.length ? `<div class="tags">${n.tags.map((t) => `<button class="tag" data-act="gotag" data-tag="${esc(t)}" data-cls="${esc(n.class_id)}">#${esc(t)}</button>`).join('')}</div>` : ''}
       ${(isHtml(n) ? plainOf(n) : n.body.trim()) ? bodyHtml(n) : '<p class="muted">No written notes. See the attachments below.</p>'}
-      ${yt.length ? `<div class="media-h">Video guides</div>${yt.map((id) => `<div class="video"><iframe src="https://www.youtube-nocookie.com/embed/${esc(id)}" title="YouTube video" loading="lazy" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></div>`).join('')}` : ''}
+      ${yt.length || ytl.length ? `<div class="media-h">Video guides</div>${ytl.map((id) => `<div class="video"><iframe src="https://www.youtube-nocookie.com/embed/videoseries?list=${esc(id)}" title="YouTube playlist" loading="lazy" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe><div class="cap">Playlist: use the list button in the player to pick a video</div></div>`).join('')}${yt.map((id) => `<div class="video"><iframe src="https://www.youtube-nocookie.com/embed/${esc(id)}" title="YouTube video" loading="lazy" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></div>`).join('')}` : ''}
       <div id="media">${n.attachments.length ? '<p class="muted small">Loading attachments…</p>' : ''}</div>
       ${canEdit(n) || isAdmin() ? `<div class="actions">
         ${canEdit(n) ? `<a class="btn" href="#/edit/${esc(n.id)}">Edit</a>` : ''}

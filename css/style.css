@@ -401,3 +401,8 @@ html[data-theme=dark] .need .prose :is(h2,h3),html[data-theme=ocean] .need .pros
 .emoji-pop button:hover,.emoji-pop button:focus-visible{background:var(--surface)}
 .msg .bub.big{background:none!important;font-size:40px;line-height:1.1;padding:2px 4px}
 .msg.mine .bub.big .tm{color:var(--mute)}
+.ncard .thumb.ytlist{background:linear-gradient(135deg,#ff0033,#7a0010)}
+.ncard .ytl{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:flex-end;gap:2px;padding:12px;color:#fff}
+.ncard .ytl-ico{position:absolute;left:12px;top:12px;width:42px;height:30px;border-radius:9px;background:#fff;color:#ff0033;display:grid;place-items:center;font-size:14px}
+.ncard .ytl-k{font-size:11.5px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;opacity:.9}
+.ncard .ytl-t{font-weight:800;font-size:16px;line-height:1.2;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
