@@ -194,7 +194,7 @@ async function loadAll() {
     sb.from('classes').select('*').order('position').order('name'),
     sb.from('sections').select('*').order('position').order('name'),
     sb.from('notes')
-      .select('id,class_id,section_id,author_id,title,body,body_format,tags,status,pinned,created_at,updated_at,published_at,author:profiles(display_name,avatar_url),attachments(id,mime,size)')
+      .select('id,class_id,section_id,author_id,title,body,body_format,tags,status,pinned,created_at,updated_at,published_at,author:profiles(display_name,avatar_url),attachments(id,mime,size,path)')
       .order('created_at', { ascending: false }).limit(2000),
     sb.from('settings').select('*').eq('id', 1).maybeSingle(),
   ]);
@@ -320,9 +320,9 @@ function render() {
   $$('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === (v === 'class' || v === 'note' ? 'home' : v)));
   $$('.admin-only').forEach((el) => (el.hidden = !isAdmin()));
   if (v !== 'new' && v !== 'edit') F = null;
-  if (v !== 'chat') stopChat();
+  if (!(v === 'chat' || (v === 'class' && parts()[2] === 'chat'))) stopChat();
   if (v === 'chat') return viewChat(id);
-  if (v === 'class') return cls(id) ? viewClass(cls(id)) : viewMissing();
+  if (v === 'class') return cls(id) ? viewClass(cls(id), parts()[2]) : viewMissing();
   if (v === 'note') { const n = S.notes.find((x) => x.id === id); return n ? viewNote(n) : viewMissing(); }
   if (v === 'new') return viewEditor(null, id);
   if (v === 'edit') { const n = S.notes.find((x) => x.id === id); return canEdit(n) ? viewEditor(n) : viewMissing(); }
@@ -381,25 +381,67 @@ function drawResults() {
 /* ------------------------------------------------------------------ */
 /* Home                                                                */
 /* ------------------------------------------------------------------ */
+function classCard(c) {
+  const n = published().filter((x) => x.class_id === c.id).length, img = coverStyle(c);
+  return `<a class="class-card has-img" style="--c:${colorOf(c)}" href="#/class/${esc(c.id)}">
+    <span class="cover${img ? '' : ' plain'}" style="${img}"><span class="chip-c">${esc((c.code || c.name).slice(0, 6))}</span></span>
+    <span class="info"><span class="name">${esc(c.name)}</span><span class="sub">${n} note${n === 1 ? '' : 's'}</span></span></a>`;
+}
 function viewHome() {
   const pub = published();
-  const cards = S.classes.map((c) => {
-    const n = pub.filter((x) => x.class_id === c.id).length;
-    const img = coverStyle(c);
-    return `<a class="class-card has-img" style="--c:${colorOf(c)}" href="#/class/${esc(c.id)}">
-      <span class="cover${img ? '' : ' plain'}" style="${img}"><span class="chip-c">${esc((c.code || c.name).slice(0, 6))}</span></span>
-      <span class="info"><span class="name">${esc(c.name)}</span><span class="sub">${n} note${n === 1 ? '' : 's'}</span></span></a>`;
-  }).join('');
-  const drafts = myDrafts().length;
+  const drafts = myDrafts().sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
+  const pinned = pub.filter((n) => n.pinned);
+  const videos = pub.filter(hasVideo);
   app.innerHTML = `<div class="page-head"><h1>Hey ${esc(firstName(S.me.display_name) || 'there')}</h1><p>${esc(CFG.TAGLINE)}</p></div>
     ${searchBox('Search all notes, tags and classes')}
     <div id="results"></div>
     <div id="whenEmpty">
-      ${drafts ? `<a class="note-row" href="#/drafts" style="border-top:1px solid var(--line);margin-bottom:16px"><div class="t">You have ${drafts} unfinished draft${drafts > 1 ? 's' : ''}</div><div class="meta">Tap to keep writing</div></a>` : ''}
-      ${S.classes.length ? `<div class="classes">${cards}</div>` : `<div class="empty">${isAdmin() ? 'No classes yet. Add them in <a href="#/admin">Admin</a>.' : 'The admin hasn’t added classes yet.'}</div>`}
-      ${pub.length ? `<div class="section-title"><h2>Just added</h2></div><div class="notes">${pub.slice(0, 8).map((n) => noteRow(n)).join('')}</div>` : ''}
+      ${drafts.length ? catRow('Keep writing', drafts) : ''}
+      ${S.classes.length ? `<section class="nrow"><div class="nrow-h"><h2>Your classes</h2><a class="more" href="#/" data-act="allclasses">See all</a></div>
+        ${S.showAllClasses ? `<div class="classes">${S.classes.map(classCard).join('')}</div>` : `<div class="nrow-wrap"><button class="nav prev" data-act="scrollrow" data-dir="-1" aria-label="Scroll left">‹</button><div class="nrow-s posters">${S.classes.map(classCard).join('')}</div><button class="nav next" data-act="scrollrow" data-dir="1" aria-label="Scroll right">›</button></div>`}</section>`
+        : `<div class="empty">${isAdmin() ? 'No classes yet. Add them in <a href="#/admin">Admin</a>.' : 'The admin hasn’t added classes yet.'}</div>`}
+      ${pinned.length ? catRow('Pinned', pinned) : ''}
+      ${pub.length ? catRow('Just added', pub.slice(0, 20)) : `<div class="empty" style="margin-top:20px">No notes yet. <a href="#/new">Share the first one.</a></div>`}
+      ${videos.length ? catRow('Video guides', videos.slice(0, 20)) : ''}
     </div>`;
-  drawResults();
+  drawResults(); hydrateThumbs();
+}
+
+/* ---- catalog rows (Netflix-style) ---- */
+const hasVideo = (n) => youtubeIds(n.body).length > 0 || n.attachments.some((a) => kind(a.mime) === 'video');
+const byNew = (a, b) => new Date(b.published_at || b.created_at) - new Date(a.published_at || a.created_at);
+function thumbOf(n) {
+  const yt = youtubeIds(n.body)[0];
+  if (yt) return { src: `https://i.ytimg.com/vi/${yt}/mqdefault.jpg`, video: true };
+  const img = n.attachments.find((a) => kind(a.mime) === 'image');
+  const video = n.attachments.some((a) => kind(a.mime) === 'video');
+  if (img) { const c = S.thumbs?.[img.path]; return { src: c && Date.now() - c.at < 50 * 60000 ? c.url : '', path: img.path, video }; }
+  return { video };
+}
+function noteCard(n) {
+  const c = cls(n.class_id), t = thumbOf(n);
+  return `<a class="ncard" href="#/note/${esc(n.id)}" style="--c:${colorOf(c)}">
+    <span class="thumb">${t.src ? `<img src="${esc(t.src)}" alt="" loading="lazy">` : t.path ? `<img data-thumb="${esc(t.path)}" alt="" loading="lazy">` : `<span class="tt">${esc(n.title)}</span>`}
+      ${t.video ? '<span class="play" aria-label="Has video">▶</span>' : ''}${n.status === 'draft' ? '<span class="pinb draft">Draft</span>' : n.pinned ? '<span class="pinb">Pinned</span>' : ''}
+      <span class="code">${esc(c?.code || '')}</span></span>
+    <span class="nc-t">${esc(n.title)}</span>
+    <span class="nc-m">${esc(authorName(n))} · ${when(n.status === 'draft' ? n.updated_at : n.published_at || n.created_at)}</span></a>`;
+}
+function catRow(title, notes, more = '') {
+  return `<section class="nrow"><div class="nrow-h"><h2>${esc(title)}</h2>${more}</div>
+    <div class="nrow-wrap"><button class="nav prev" data-act="scrollrow" data-dir="-1" aria-label="Scroll left">‹</button>
+    <div class="nrow-s">${notes.map(noteCard).join('')}</div>
+    <button class="nav next" data-act="scrollrow" data-dir="1" aria-label="Scroll right">›</button></div></section>`;
+}
+// Load private image thumbnails in one batch
+async function hydrateThumbs() {
+  const imgs = $$('img[data-thumb]:not([src])');
+  if (!imgs.length) return;
+  const paths = [...new Set(imgs.map((i) => i.dataset.thumb))].slice(0, 100);
+  const urls = await signedUrls(paths);
+  S.thumbs = S.thumbs || {};
+  for (const [p, u] of Object.entries(urls)) S.thumbs[p] = { url: u, at: Date.now() };
+  imgs.forEach((i) => { const u = urls[i.dataset.thumb]; if (u) i.src = u; });
 }
 
 function viewSearch() {
@@ -416,29 +458,69 @@ function viewSearch() {
 /* ------------------------------------------------------------------ */
 /* Class page                                                          */
 /* ------------------------------------------------------------------ */
-function viewClass(c) {
+const HUB_TABS = [['home', 'Home'], ['notes', 'Notes'], ['guide', 'Need to know'], ['chat', 'Chat']];
+function viewClass(c, tab = 'home') {
   if (S.lastClass !== c.id) { S.lastClass = c.id; S.sec = 'all'; S.tag = null; }
+  if (!HUB_TABS.some(([k]) => k === tab)) tab = 'home';
+  const img = imgUrl(c.image_url), big = tab === 'home';
+  const shell = (inner) => `<div class="hub" style="--c:${colorOf(c)}">
+    <header class="hub-hero${big ? '' : ' compact'}${img ? '' : ' plain'}" style="${img ? `--img:url(&quot;${esc(img)}&quot;)` : ''}">
+      <div class="hh-in"><a class="back" href="#/">‹ All classes</a>
+        ${c.code ? `<div class="code">${esc(c.code)}</div>` : ''}<h1>${esc(c.name)}</h1>
+        ${big && c.description ? `<p>${esc(c.description)}</p>` : ''}
+        ${big ? `<div class="row"><a class="btn hero-btn" href="#/new/${esc(c.id)}">+ Add a note</a><a class="btn hero-ghost" href="#/class/${esc(c.id)}/chat">Class chat</a></div>` : ''}</div>
+      ${/pexels\.com/.test(c.image_url || '') ? '<span class="credit">Photo: Pexels</span>' : ''}</header>
+    <nav class="hub-tabs" aria-label="${esc(c.name)} sections">${HUB_TABS.map(([k, l]) => `<a class="${tab === k ? 'on' : ''}" href="#/class/${esc(c.id)}${k === 'home' ? '' : '/' + k}" ${tab === k ? 'aria-current="page"' : ''}>${l}</a>`).join('')}</nav>
+    <div class="hub-body">${inner}</div></div>`;
+  if (tab === 'chat') { app.innerHTML = shell('<div id="hubChat"></div>'); return viewChat(c.id, $('#hubChat')); }
+  if (tab === 'guide') {
+    app.innerHTML = shell(c.need_to_know?.trim() ? `<article class="guide prose">${md(c.need_to_know)}</article>` : `<div class="empty">No guide yet.${isAdmin() ? ' Add one in <a href="#/admin">Admin → Classes</a>.' : ''}</div>`);
+    return;
+  }
+  if (tab === 'notes') { app.innerHTML = shell(classNotes(c)); return; }
+  app.innerHTML = shell(classHome(c)); hydrateThumbs();
+}
+function classHome(c) {
+  const all = published().filter((n) => n.class_id === c.id).sort(byNew);
+  const secs = S.sections.filter((s) => s.class_id === c.id);
+  const seeAll = (sec) => `<a class="more" href="#/class/${esc(c.id)}/notes" data-act="seeall" data-sec="${esc(sec)}">See all</a>`;
+  let out = '';
+  if (c.need_to_know?.trim()) {
+    const line = c.need_to_know.split('\n').map((l) => l.trim()).find((l) => l && !/^(#|[-*•]|\d+[.)]|\*[^*])/.test(l)) || '';
+    const first = plain(line).slice(0, 180);
+    out += `<a class="start-card" href="#/class/${esc(c.id)}/guide"><span class="sc-k">Start here</span><strong>Need to know about ${esc(c.code || c.name)}</strong><span class="muted">${esc(first)}…</span><span class="sc-go">Read the guide ›</span></a>`;
+  }
+  if (!all.length) return out + `<div class="empty" style="margin-top:16px">No notes in this class yet. <a href="#/new/${esc(c.id)}">Be the first to share one.</a></div>`;
+  const pinned = all.filter((n) => n.pinned);
+  if (pinned.length) out += catRow('Pinned', pinned);
+  const week = all.filter((n) => Date.now() - new Date(n.published_at || n.created_at) < 7 * 86400000);
+  out += catRow(week.length ? 'New this week' : 'Latest', (week.length ? week : all).slice(0, 20), seeAll('all'));
+  const vids = all.filter(hasVideo);
+  if (vids.length) out += catRow('Video guides', vids);
+  for (const sc of secs) { const ns = all.filter((n) => n.section_id === sc.id); if (ns.length) out += catRow(sc.name, ns, seeAll(sc.id)); }
+  const gen = all.filter((n) => !n.section_id); if (gen.length && secs.length) out += catRow('General', gen);
+  const tagCount = {}; all.forEach((n) => n.tags.forEach((t) => (tagCount[t] = (tagCount[t] || 0) + 1)));
+  const tags = Object.entries(tagCount).sort((a, b) => b[1] - a[1]).slice(0, 16);
+  if (tags.length) out += `<section class="nrow"><div class="nrow-h"><h2>Popular tags</h2></div><div class="tags">${tags.map(([t, k]) => `<button class="tag" data-act="hubtag" data-tag="${esc(t)}" data-cls="${esc(c.id)}">#${esc(t)} <span class="muted">${k}</span></button>`).join('')}</div></section>`;
+  const by = {}; all.forEach((n) => { if (n.author_id) by[n.author_id] = by[n.author_id] || { n: 0, a: n.author }; if (n.author_id) by[n.author_id].n++; });
+  const top = Object.values(by).sort((a, b) => b.n - a.n).slice(0, 8);
+  if (top.length) out += `<section class="nrow"><div class="nrow-h"><h2>Top sharers</h2></div><div class="sharers">${top.map((x) => `<span class="sharer"><img src="${esc(avatar(x.a))}" alt=""><span>${esc(firstName(x.a?.display_name) || 'Classmate')}</span><b>${x.n}</b></span>`).join('')}</div></section>`;
+  return out;
+}
+function classNotes(c) {
   const secs = S.sections.filter((s) => s.class_id === c.id);
   const all = published().filter((n) => n.class_id === c.id);
   let list = S.sec === 'all' ? all : all.filter((n) => n.section_id === S.sec);
   const tags = [...new Set(list.flatMap((n) => n.tags))].sort();
   if (S.tag) list = list.filter((n) => n.tags.includes(S.tag));
-  list = [...list].sort((a, b) => (b.pinned - a.pinned) || (new Date(b.published_at || b.created_at) - new Date(a.published_at || a.created_at)));
-  app.innerHTML = `<a class="back" href="#/">‹ All classes</a>
-    <div class="class-hero${imgUrl(c.image_url) ? ' has-img' : ''}" style="--c:${colorOf(c)};${imgUrl(c.image_url) ? `--img:url(&quot;${esc(imgUrl(c.image_url))}&quot;)` : ''}">
-      ${c.code ? `<div class="code">${esc(c.code)}</div>` : ''}<h1>${esc(c.name)}</h1>
-      ${c.description ? `<p>${esc(c.description)}</p>` : ''}<a class="btn" href="#/new/${esc(c.id)}">+ Add a note</a>
-      ${/pexels\.com/.test(c.image_url || '') ? '<span class="credit">Photo: Pexels</span>' : ''}</div>
-    ${c.need_to_know?.trim() ? `<details class="need" style="--c:${colorOf(c)}" ${S.needOpen?.[c.id] === false ? '' : 'open'} data-need="${esc(c.id)}"><summary><span>Need to know</span><span class="chev">›</span></summary><div class="prose">${md(c.need_to_know)}</div></details>` : ''}
-    <div class="tabs" role="tablist">
+  list = [...list].sort((a, b) => (b.pinned - a.pinned) || byNew(a, b));
+  return `<div class="tabs" role="tablist">
       <button class="${S.sec === 'all' ? 'on' : ''}" data-act="sec" data-id="all">All · ${all.length}</button>
       ${secs.map((s) => `<button class="${S.sec === s.id ? 'on' : ''}" data-act="sec" data-id="${esc(s.id)}">${esc(s.name)} · ${all.filter((n) => n.section_id === s.id).length}</button>`).join('')}
     </div>
     ${tags.length ? `<div class="tags">${tags.map((t) => `<button class="tag ${S.tag === t ? 'on' : ''}" data-act="tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : '<div style="height:12px"></div>'}
-    ${list.length ? `<div class="notes" style="--c:${colorOf(c)}">${list.map((n) => noteRow(n, false)).join('')}</div>`
+    ${list.length ? `<div class="notes">${list.map((n) => noteRow(n, false)).join('')}</div>`
       : `<div class="empty">Nothing here yet. <a href="#/new/${esc(c.id)}">Share the first note.</a></div>`}`;
-  const nd = $('details.need');
-  if (nd) nd.addEventListener('toggle', () => { S.needOpen = { ...(S.needOpen || {}), [c.id]: nd.open }; });
 }
 
 /* ------------------------------------------------------------------ */
@@ -766,8 +848,13 @@ function viewDrafts() {
 /* ------------------------------------------------------------------ */
 function viewMe() {
   const mine = published().filter((n) => n.author_id === S.me.id);
-  app.innerHTML = `<div class="page-head row" style="gap:14px"><img src="${esc(avatar(S.me))}" alt="" style="width:56px;height:56px;border-radius:50%;object-fit:cover">
-      <div><h1 style="font-size:24px">${esc(S.me.display_name || 'You')}</h1><div class="muted small">${esc(S.session.user.email || '')} · ${isAdmin() ? 'Admin' : 'Member'}</div></div></div>
+  const gpic = safeUrl(S.session.user.user_metadata?.avatar_url || S.session.user.user_metadata?.picture);
+  app.innerHTML = `<div class="page-head me-head">
+      <label class="pfp" title="Change profile photo"><img id="pfpImg" src="${esc(avatar(S.me))}" alt="Your profile photo"><span class="pfp-edit">Change</span>
+        <input type="file" id="pfpIn" accept="image/jpeg,image/png,image/webp" hidden></label>
+      <div><h1 style="font-size:24px">${esc(S.me.display_name || 'You')}</h1><div class="muted small">${esc(S.session.user.email || '')} · ${isAdmin() ? 'Admin' : 'Member'}</div>
+        <div class="row" style="margin-top:8px;gap:6px"><button class="btn sm" data-act="pfp">Change photo</button>
+        ${/\/avatars\//.test(S.me.avatar_url || '') ? `<button class="btn sm ghost" data-act="pfpreset">${gpic ? 'Use Google photo' : 'Remove photo'}</button>` : ''}</div></div></div>
     <form id="meForm"><label for="dn">Name classmates see</label><div class="row"><input id="dn" class="grow" style="flex:1 1 200px" maxlength="60" value="${esc(S.me.display_name || '')}"><button class="btn">Save</button></div></form>
     <div class="section-title"><h2>Theme</h2><span class="muted small">Saved on this device</span></div>
     <div class="themes" role="radiogroup" aria-label="Theme">${THEMES.map(([id, name, bg, sf, ac, mu]) => `<label class="theme-opt" style="--tb:${bg};--ts:${sf};--ta:${ac};--tm:${mu}">
@@ -777,6 +864,7 @@ function viewMe() {
     ${mine.length ? `<div class="notes">${mine.map((n) => noteRow(n)).join('')}</div>` : '<p class="muted">You haven’t published anything yet.</p>'}
     <button class="btn block" data-act="signout" style="margin-top:28px">Sign out</button>`;
   if (!isAdmin()) loadMyRequest();
+  $('#pfpIn').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) changeAvatar(f); };
   $('.themes').addEventListener('change', (e) => { if (e.target.name === 'theme') { applyTheme(e.target.value); toast(`Theme: ${THEMES.find((t) => t[0] === e.target.value)[1]}`); } });
   $('#meForm').onsubmit = async (e) => {
     e.preventDefault();
@@ -785,6 +873,42 @@ function viewMe() {
     if (error) return toast(friendlyError(error));
     S.me.display_name = name; await loadAll(); toast('Name updated.'); render();
   };
+}
+
+// Crop to a square, shrink to 256 px and upload as the profile photo
+async function squareJpeg(file, px = 256) {
+  const bmp = await createImageBitmap(file);
+  const side = Math.min(bmp.width, bmp.height);
+  const cv = document.createElement('canvas'); cv.width = cv.height = px;
+  const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, px, px);
+  ctx.drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, px, px);
+  return new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.86));
+}
+async function clearOldAvatars(keep) {
+  const { data } = await sb.storage.from('avatars').list(S.me.id);
+  const old = (data || []).map((f) => `${S.me.id}/${f.name}`).filter((p) => p !== keep);
+  if (old.length) await sb.storage.from('avatars').remove(old);
+}
+async function setAvatarUrl(url) {
+  const { error } = await sb.from('profiles').update({ avatar_url: url }).eq('id', S.me.id);
+  if (error) throw error;
+  S.me.avatar_url = url; chat.people[S.me.id] = { display_name: S.me.display_name, avatar_url: url };
+  chrome(true); await loadAll(); render();
+}
+async function changeAvatar(file) {
+  if (!/^image\/(jpeg|png|webp)$/.test(file.type)) return toast('Pick a JPG, PNG or WebP photo.');
+  if (file.size > 15 * 1048576) return toast('That photo is too big. Pick one under 15 MB.');
+  try {
+    toast('Uploading photo…');
+    const blob = await squareJpeg(file);
+    const path = `${S.me.id}/${Date.now()}.jpg`;
+    const up = await sb.storage.from('avatars').upload(path, blob, { contentType: 'image/jpeg', upsert: false });
+    if (up.error) throw up.error;
+    const url = sb.storage.from('avatars').getPublicUrl(path).data.publicUrl;
+    await setAvatarUrl(url);
+    clearOldAvatars(path);
+    toast('Profile photo updated.');
+  } catch (e) { toast(friendlyError(e)); }
 }
 
 /* ------------------------------------------------------------------ */
@@ -925,17 +1049,20 @@ async function loadPerson(id) {
   const { data } = await sb.from('profiles').select('id,display_name,avatar_url').eq('id', id).maybeSingle();
   chat.people[id] = data || { display_name: 'A classmate' };
 }
-function viewChat(roomId) {
+const EMOJI = '😀 😁 😂 🤣 😊 😍 🥰 😎 🤔 😅 😭 😡 😴 🤯 🥳 😬 🙃 😇 🤓 🫡 😤 💀 🫠 👍 👎 👏 🙌 🙏 💪 👀 🤝 ✌️ 🤞 👋 👌 ❤️ 💙 🔥 💯 ✨ 🎉 ✅ ❌ ⚠️ ❓ 💡 📚 📝 📌 📎 📅 ⏰ 💻 🖥️ ⌨️ 🔌 📡 🌐 🧠 🧮 📊 ☕ 🍕 🎮 🏆 🚀'.split(' ');
+const bigEmoji = (t) => /^(?:\p{Extended_Pictographic}|\uFE0F|\u200D|\s){1,12}$/u.test(t) && [...t.replace(/\s/g, '')].filter((ch) => /\p{Extended_Pictographic}/u.test(ch)).length <= 3;
+function viewChat(roomId, target) {
   const rooms = chatRooms();
   const room = rooms.some((r) => r.id === roomId) ? roomId : 'general';
   const rname = rooms.find((r) => r.id === room).name;
   if (chat.room !== room) stopChat();
   chat.room = room; chat.sel = null;
   chat.people[S.me.id] = { display_name: S.me.display_name, avatar_url: S.me.avatar_url };
-  app.innerHTML = `<div class="chat">
-    <div class="rooms" role="tablist" aria-label="Chat rooms">${rooms.map((r) => `<button class="${r.id === room ? 'on' : ''}" data-act="room" data-id="${esc(r.id)}">${r.id === 'general' ? '# ' : ''}${esc(r.name)}</button>`).join('')}</div>
+  (target || app).innerHTML = `<div class="chat${target ? ' in-hub' : ''}">
+    ${target ? '' : `<div class="rooms" role="tablist" aria-label="Chat rooms">${rooms.map((r) => `<button class="${r.id === room ? 'on' : ''}" data-act="room" data-id="${esc(r.id)}">${r.id === 'general' ? '# ' : ''}${esc(r.name)}</button>`).join('')}</div>`}
     <div class="msgs" id="msgs" aria-live="polite"><p class="muted small" style="text-align:center;padding:24px">Loading messages…</p></div>
-    <form id="chatForm" autocomplete="off"><textarea id="chatIn" rows="1" maxlength="1000" placeholder="Message ${esc(rname)}" aria-label="Message"></textarea><button class="btn primary">Send</button></form>
+    <form id="chatForm" autocomplete="off"><div class="emoji-wrap"><button type="button" class="btn emoji-btn" data-act="emoji" aria-label="Add emoji" title="Emoji">😊</button>
+      <div class="emoji-pop" hidden role="dialog" aria-label="Emoji">${EMOJI.map((em) => `<button type="button" data-act="putemoji" data-e="${em}" aria-label="${em}">${em}</button>`).join('')}</div></div><textarea id="chatIn" rows="1" maxlength="1000" placeholder="Message ${esc(rname)}" aria-label="Message"></textarea><button class="btn primary">Send</button></form>
   </div>`;
   const ta = $('#chatIn');
   const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(140, ta.scrollHeight) + 'px'; };
@@ -979,7 +1106,7 @@ function drawMsgs(toBottom) {
     const cont = prev && prev.author_id === m.author_id && d - new Date(prev.created_at) < 5 * 60000;
     const canDel = mine || isAdmin();
     out += `<div class="msg${mine ? ' mine' : ''}${cont ? ' cont' : ''}"><img src="${esc(avatar(p))}" alt="">
-      <div><div class="bub" ${canDel ? `data-act="msgtap" data-id="${m.id}" role="button" tabindex="0"` : ''}>${mine ? '' : `<div class="who">${esc(p.display_name || 'A classmate')}</div>`}${linkify(m.body)}
+      <div><div class="bub${bigEmoji(m.body) ? ' big' : ''}" ${canDel ? `data-act="msgtap" data-id="${m.id}" role="button" tabindex="0"` : ''}>${mine ? '' : `<div class="who">${esc(p.display_name || 'A classmate')}</div>`}${linkify(m.body)}
         <div class="tm">${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</div></div>
         ${chat.sel === m.id ? `<button class="del" data-act="delmsg" data-id="${m.id}">Delete message</button>` : ''}</div></div>`;
     prev = m;
@@ -1017,7 +1144,10 @@ document.addEventListener('click', async (e) => {
     case 'recheck': return onSession(S.session);
     case 'sec': S.sec = id; S.tag = null; return render();
     case 'tag': S.tag = S.tag === b.dataset.tag ? null : b.dataset.tag; return render();
-    case 'gotag': S.lastClass = b.dataset.cls; S.sec = 'all'; S.tag = b.dataset.tag; location.hash = '#/class/' + b.dataset.cls; return;
+    case 'gotag': case 'hubtag': S.lastClass = b.dataset.cls; S.sec = 'all'; S.tag = b.dataset.tag; location.hash = '#/class/' + b.dataset.cls + '/notes'; return;
+    case 'seeall': e.preventDefault(); S.sec = b.dataset.sec || 'all'; S.tag = null; location.hash = b.getAttribute('href'); return;
+    case 'allclasses': e.preventDefault(); S.showAllClasses = !S.showAllClasses; b.textContent = S.showAllClasses ? 'Show less' : 'See all'; return render();
+    case 'scrollrow': { const sc = b.parentElement.querySelector('.nrow-s'); sc.scrollBy({ left: +b.dataset.dir * sc.clientWidth * 0.85, behavior: 'smooth' }); return; }
     case 'searchtag': S.q = b.dataset.tag; $('#q').value = S.q; return drawResults();
     case 'zoom': { const lb = $('#lightbox'); lb.querySelector('img').src = b.dataset.src; lb.hidden = false; return; }
     case 'discardlocal': { writeLocal(localKey(), null); const keep = F?.id; F = null; if (keep) { location.hash = '#/note/' + keep; } else { render(); } return; }
@@ -1083,6 +1213,14 @@ document.addEventListener('click', async (e) => {
       if (error) return toast(friendlyError(error));
       toast('Request declined.'); return loadAdminRequests();
     }
+    case 'pfp': $('#pfpIn')?.click(); return;
+    case 'pfpreset': {
+      const g = safeUrl(S.session.user.user_metadata?.avatar_url || S.session.user.user_metadata?.picture);
+      try { await setAvatarUrl(g || null); clearOldAvatars(null); toast(g ? 'Using your Google photo.' : 'Photo removed.'); } catch (err) { toast(friendlyError(err)); }
+      return;
+    }
+    case 'emoji': { const pop = b.nextElementSibling; pop.hidden = !pop.hidden; return; }
+    case 'putemoji': { const ta = $('#chatIn'); if (!ta) return; ta.setRangeText(b.dataset.e, ta.selectionStart, ta.selectionEnd, 'end'); ta.focus(); ta.dispatchEvent(new Event('input')); return; }
     case 'room': location.hash = '#/chat/' + id; return;
     case 'msgtap': chat.sel = chat.sel === +id ? null : +id; return drawMsgs();
     case 'delmsg': {
@@ -1103,6 +1241,8 @@ async function memberUpdate(btn, id, patch, ok) {
 }
 
 document.addEventListener('input', (e) => { if (e.target.id === 'q') { S.q = e.target.value; drawResults(); } });
+document.addEventListener('pointerdown', (e) => { if (!e.target.closest('.emoji-wrap')) $$('.emoji-pop').forEach((p) => (p.hidden = true)); });
+addEventListener('keydown', (e) => { if (e.key === 'Escape') $$('.emoji-pop').forEach((p) => (p.hidden = true)); });
 $('#lightbox').addEventListener('click', () => ($('#lightbox').hidden = true));
 addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#lightbox').hidden = true; });
 addEventListener('beforeunload', (e) => { if (F?.files?.length || F?.saving) { e.preventDefault(); e.returnValue = ''; } });

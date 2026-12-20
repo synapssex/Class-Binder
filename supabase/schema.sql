@@ -262,3 +262,31 @@ create policy "delete own message or admin" on public.messages for delete to aut
   using (author_id = auth.uid() or public.is_admin());
 -- Send new and deleted messages to open chat windows instantly
 alter publication supabase_realtime add table public.messages;
+
+-- =====================================================================
+-- Profile photos: a public "avatars" bucket, 2 MB max, images only
+-- =====================================================================
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('avatars', 'avatars', true, 2097152, array['image/jpeg', 'image/png', 'image/webp'])
+on conflict (id) do nothing;
+create policy "upload own avatar" on storage.objects for insert to authenticated
+  with check (bucket_id = 'avatars' and public.is_member() and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "see avatars" on storage.objects for select to authenticated using (bucket_id = 'avatars');
+create policy "delete own avatar" on storage.objects for delete to authenticated
+  using (bucket_id = 'avatars' and ((storage.foldername(name))[1] = auth.uid()::text or public.is_admin()));
+
+-- Profile photo links may only point at our own avatar storage or Google's photo server
+create or replace function public.guard_profile() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is not null and not public.is_admin() then
+    new.role := old.role;
+    new.approved := old.approved;
+  end if;
+  if new.avatar_url is distinct from old.avatar_url and new.avatar_url is not null
+     and new.avatar_url not like 'https://%.supabase.co/storage/v1/object/public/avatars/%'
+     and new.avatar_url not like 'https://lh3.googleusercontent.com/%' then
+    new.avatar_url := old.avatar_url;
+  end if;
+  return new;
+end $$;
