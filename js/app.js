@@ -126,6 +126,58 @@ function md(src) {
   return out;
 }
 const plain = (s) => String(s || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*`>\[\]]/g, '').replace(/\(https?:\/\/[^)]+\)/g, '').replace(/\s+/g, ' ').trim();
+const isHtml = (n) => n?.body_format === 'html';
+// Text-only version of a note body, for excerpts and search
+function plainOf(n) {
+  if (!isHtml(n)) return plain(n?.body);
+  const d = document.createElement('div');
+  d.innerHTML = cleanHtml(n.body).replace(/<\/(p|h[1-6]|li|pre|div|blockquote)>/gi, ' $&');
+  return d.textContent.replace(/\s+/g, ' ').trim();
+}
+// Clean pasted/saved HTML so nobody can sneak scripts into a note
+function cleanHtml(html) {
+  if (!window.DOMPurify) return esc(html);
+  return window.DOMPurify.sanitize(String(html || ''), {
+    ALLOWED_TAGS: ['p', 'br', 'h1', 'h2', 'h3', 'strong', 'b', 'em', 'i', 'u', 's', 'sub', 'sup', 'a', 'ol', 'ul', 'li', 'blockquote', 'pre', 'code', 'span', 'div'],
+    ALLOWED_ATTR: ['href', 'target', 'rel', 'class', 'style', 'data-list', 'data-language', 'spellcheck', 'contenteditable'],
+    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:)/i,
+  });
+}
+if (window.DOMPurify) window.DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+  if (node.tagName === 'A') { node.setAttribute('target', '_blank'); node.setAttribute('rel', 'noopener noreferrer'); }
+  if (node.hasAttribute && node.hasAttribute('contenteditable')) node.removeAttribute('contenteditable');
+});
+function bodyHtml(n) {
+  if (isHtml(n)) return `<div class="note-body ql-snow"><div class="ql-editor">${cleanHtml(n.body)}</div></div>`;
+  return `<div class="prose">${md(n.body)}</div>`;
+}
+
+/* Storage: the free plan has 1 GB for all files, 50 MB per file */
+const STORAGE_WARN = 0.85;
+async function storageUsed() {
+  const { data, error } = await sb.rpc('storage_used');
+  if (error || data == null) return S.notes.reduce((t, n) => t + n.attachments.reduce((a, x) => a + (Number(x.size) || 0), 0), 0);
+  return Number(data);
+}
+const mb = (b) => (b / 1048576 >= 1000 ? (b / 1073741824).toFixed(2) + ' GB' : Math.round(b / 1048576) + ' MB');
+
+/* Pop-up box: resolves with the value of the button pressed (or null) */
+function showModal({ title, html, icon = '!', bad = false, actions = [{ label: 'OK', value: true, primary: true }] }) {
+  return new Promise((resolve) => {
+    const m = $('#modal');
+    $('#modalTitle').textContent = title;
+    $('#modalBody').innerHTML = `<span class="warn-icon${bad ? ' bad' : ''}" aria-hidden="true">${esc(icon)}</span>${html}`;
+    const row = $('#modalActions');
+    row.innerHTML = actions.map((a, i) => `<button class="btn ${a.primary ? 'primary' : ''}" data-mi="${i}">${esc(a.label)}</button>`).join('');
+    const done = (v) => { m.hidden = true; m.onclick = null; document.removeEventListener('keydown', onKey); resolve(v); };
+    const onKey = (e) => { if (e.key === 'Escape') done(null); };
+    m.onclick = (e) => { const b = e.target.closest('[data-mi]'); if (b) done(actions[+b.dataset.mi].value); else if (e.target === m) done(null); };
+    document.addEventListener('keydown', onKey);
+    m.hidden = false;
+    row.querySelector('.primary, button')?.focus();
+  });
+}
+const LINK_TIP = '<p><strong>Use a link instead:</strong> upload the file to <strong>Google Drive</strong> (set it to "Anyone with the link") or the video to <strong>YouTube</strong>, then paste the link in your note. YouTube links play right inside the note.</p>';
 function youtubeIds(body) {
   const ids = new Set(), re = /(?:youtube\.com\/(?:watch\?(?:[^\s]*&)?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([\w-]{11})/g;
   let m; while ((m = re.exec(String(body || '')))) ids.add(m[1]);
@@ -140,7 +192,7 @@ async function loadAll() {
     sb.from('classes').select('*').order('position').order('name'),
     sb.from('sections').select('*').order('position').order('name'),
     sb.from('notes')
-      .select('id,class_id,section_id,author_id,title,body,tags,status,pinned,created_at,updated_at,published_at,author:profiles(display_name,avatar_url),attachments(id,mime,size)')
+      .select('id,class_id,section_id,author_id,title,body,body_format,tags,status,pinned,created_at,updated_at,published_at,author:profiles(display_name,avatar_url),attachments(id,mime,size)')
       .order('created_at', { ascending: false }).limit(2000),
     sb.from('settings').select('*').eq('id', 1).maybeSingle(),
   ]);
@@ -296,7 +348,7 @@ function noteRow(n, showClass = true) {
   if (yt) counts.push(`${yt} video link${yt > 1 ? 's' : ''}`);
   return `<a class="note-row" style="--c:${colorOf(c)}" href="#/note/${esc(n.id)}">
     <div class="t">${n.status === 'draft' ? '<span class="badge draft">Draft</span> ' : ''}${n.pinned ? '<span class="badge">Pinned</span> ' : ''}${esc(n.title)}</div>
-    ${plain(n.body) ? `<p class="ex">${esc(plain(n.body).slice(0, 200))}</p>` : ''}
+    ${plainOf(n) ? `<p class="ex">${esc(plainOf(n).slice(0, 200))}</p>` : ''}
     <div class="meta">${showClass ? `<span><span class="dot"></span>${esc(c?.code || c?.name || '')}</span>` : ''}${s ? `<span>${esc(s.name)}</span>` : ''}
       ${counts.length ? `<span>${counts.join(' · ')}</span>` : ''}<span>${esc(authorName(n))}</span><span>${when(n.status === 'draft' ? n.updated_at : n.published_at || n.created_at)}</span></div></a>`;
 }
@@ -305,7 +357,7 @@ function searchHits(q) {
   if (!words.length) return [];
   return published().filter((n) => {
     const c = cls(n.class_id), s = sec(n.section_id);
-    const hay = [n.title, n.body, n.tags.join(' '), c?.name, c?.code, s?.name, authorName(n)].join(' ').toLowerCase();
+    const hay = [n.title, plainOf(n), n.tags.join(' '), c?.name, c?.code, s?.name, authorName(n)].join(' ').toLowerCase();
     return words.every((w) => hay.includes(w));
   });
 }
@@ -391,7 +443,7 @@ function viewNote(n) {
       <h1 style="margin-top:6px">${esc(n.title)}</h1>
       <div class="note-meta"><img src="${esc(avatar(n.author))}" alt=""><span><strong style="color:var(--ink)">${esc(authorName(n))}</strong> · ${when(n.published_at || n.created_at)}${n.status === 'draft' ? ' · <span class="badge draft">Draft — only you can see this</span>' : ''}${n.pinned ? ' · <span class="badge">Pinned</span>' : ''}</span></div>
       ${n.tags.length ? `<div class="tags">${n.tags.map((t) => `<button class="tag" data-act="gotag" data-tag="${esc(t)}" data-cls="${esc(n.class_id)}">#${esc(t)}</button>`).join('')}</div>` : ''}
-      <div class="prose">${md(n.body) || '<p class="muted">No written notes. See the attachments below.</p>'}</div>
+      ${(isHtml(n) ? plainOf(n) : n.body.trim()) ? bodyHtml(n) : '<p class="muted">No written notes. See the attachments below.</p>'}
       ${yt.length ? `<div class="media-h">Video guides</div>${yt.map((id) => `<div class="video"><iframe src="https://www.youtube-nocookie.com/embed/${esc(id)}" title="YouTube video" loading="lazy" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></div>`).join('')}` : ''}
       <div id="media">${n.attachments.length ? '<p class="muted small">Loading attachments…</p>' : ''}</div>
       ${canEdit(n) || isAdmin() ? `<div class="actions">
@@ -423,13 +475,29 @@ const localKey = () => `cb:draft:${S.me.id}:${F?.id || 'new'}`;
 function readLocal(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch { return null; } }
 function writeLocal(key, v) { try { v ? localStorage.setItem(key, JSON.stringify(v)) : localStorage.removeItem(key); } catch { /* storage off */ } }
 
+const ICON_UNDO = '<svg viewBox="0 0 18 18"><path class="ql-stroke" d="M6 4 3 7l3 3"/><path class="ql-stroke" d="M3 7h7a4 4 0 0 1 0 8H8"/></svg>';
+const ICON_REDO = '<svg viewBox="0 0 18 18"><path class="ql-stroke" d="m12 4 3 3-3 3"/><path class="ql-stroke" d="M15 7H8a4 4 0 0 0 0 8h2"/></svg>';
+const TOOLBAR = `<div id="qtool">
+  <span class="ql-formats"><button type="button" class="ql-undo" title="Undo (Ctrl+Z)">${ICON_UNDO}</button><button type="button" class="ql-redo" title="Redo (Ctrl+Y)">${ICON_REDO}</button></span>
+  <span class="ql-formats"><select class="ql-header" title="Text style"><option selected></option><option value="1"></option><option value="2"></option><option value="3"></option></select>
+    <select class="ql-font" title="Font"><option selected></option><option value="serif"></option><option value="monospace"></option></select>
+    <select class="ql-size" title="Text size"><option value="small"></option><option selected></option><option value="large"></option><option value="huge"></option></select></span>
+  <span class="ql-formats"><button type="button" class="ql-bold" title="Bold (Ctrl+B)"></button><button type="button" class="ql-italic" title="Italic (Ctrl+I)"></button><button type="button" class="ql-underline" title="Underline (Ctrl+U)"></button><button type="button" class="ql-strike" title="Strikethrough"></button></span>
+  <span class="ql-formats"><select class="ql-color" title="Text colour"></select><select class="ql-background" title="Highlight"></select></span>
+  <span class="ql-formats"><button type="button" class="ql-link" title="Link (Ctrl+K)"></button><button type="button" class="ql-blockquote" title="Quote"></button><button type="button" class="ql-code-block" title="Code block"></button></span>
+  <span class="ql-formats"><select class="ql-align" title="Align"></select></span>
+  <span class="ql-formats"><button type="button" class="ql-list" value="bullet" title="Bullet list"></button><button type="button" class="ql-list" value="ordered" title="Numbered list"></button><button type="button" class="ql-list" value="check" title="Checklist"></button><button type="button" class="ql-indent" value="-1" title="Decrease indent"></button><button type="button" class="ql-indent" value="+1" title="Increase indent"></button></span>
+  <span class="ql-formats"><button type="button" class="ql-script" value="sub" title="Subscript"></button><button type="button" class="ql-script" value="super" title="Superscript"></button><button type="button" class="ql-clean" title="Clear formatting"></button></span>
+</div>`;
+let Q = null; // the Quill editor
+
 function viewEditor(n, presetClass) {
   if (!S.classes.length) { app.innerHTML = `<div class="empty" style="margin-top:30px">There are no classes to post in yet.</div>`; return; }
   if (F && F.id === (n?.id || null) && $('#nf')) return; // already open
-  F = { id: n?.id || null, status: n?.status || 'new', existing: [], removed: [], files: [], dirty: false, saving: false };
+  F = { id: n?.id || null, status: n?.status || 'new', existing: [], removed: [], files: [], dirty: false, saving: false, used: null };
   let v = {
     class_id: n?.class_id || (cls(presetClass) ? presetClass : S.classes[0].id),
-    section_id: n?.section_id || '', title: n?.title || '', body: n?.body || '', tags: (n?.tags || []).join(', '),
+    section_id: n?.section_id || '', title: n?.title || '', tags: (n?.tags || []).join(', '),
   };
   const local = readLocal(localKey());
   let restored = false;
@@ -437,7 +505,7 @@ function viewEditor(n, presetClass) {
 
   const isPub = F.status === 'published';
   app.innerHTML = `<a class="back" href="${n ? '#/note/' + esc(n.id) : '#/'}">‹ ${n ? 'Back to note' : 'Cancel'}</a>
-    <div class="editor"><h1>${n ? (isPub ? 'Edit note' : 'Edit draft') : 'New note'}</h1>
+    <div class="editor" style="max-width:900px"><h1>${n ? (isPub ? 'Edit note' : 'Edit draft') : 'New note'}</h1>
     ${restored ? `<p class="hint" style="font-size:14px">Brought back your unsaved changes from this device. <button class="btn sm ghost" data-act="discardlocal">Discard them</button></p>` : ''}
     <form id="nf" autocomplete="off">
       <div class="two">
@@ -445,28 +513,46 @@ function viewEditor(n, presetClass) {
         <div><label for="fs">Section</label><select id="fs"></select></div>
       </div>
       <label for="ft">Title</label><input id="ft" maxlength="140" placeholder="e.g. Chapter 4 — Normalisation (1NF to 3NF)" value="${esc(v.title)}">
-      <label for="fb">Notes</label>
-      <div class="row" style="justify-content:space-between">
-        <div class="toolbar" aria-label="Formatting">
-          <button type="button" data-fmt="bold" title="Bold">B</button><button type="button" data-fmt="h" title="Heading">H</button>
-          <button type="button" data-fmt="ul" title="Bullet list">•</button><button type="button" data-fmt="ol" title="Numbered list">1.</button>
-          <button type="button" data-fmt="code" title="Code">{ }</button><button type="button" data-fmt="link" title="Link">🔗</button>
-        </div>
-        <div class="preview-toggle"><button type="button" class="on" data-act="mode" data-m="write">Write</button><button type="button" data-act="mode" data-m="preview">Preview</button></div>
-      </div>
-      <textarea id="fb" placeholder="Type or paste your notes. Paste a YouTube link and it shows up as a video.">${esc(v.body)}</textarea>
-      <div id="pv" class="preview prose" hidden></div>
+      <label>Notes</label>
+      <div class="doc-wrap">${TOOLBAR}<div class="doc-page"><div id="qed"></div></div>
+        <div class="doc-status"><span id="wc">0 words</span><span>Paste a YouTube link and it plays in the note</span></div></div>
       <label for="ftag">Tags</label><input id="ftag" placeholder="exam, chapter 4, past paper" value="${esc(v.tags)}">
       <p class="hint">Separate with commas. Classmates tap tags to jump to notes.</p>
       <label>Images, videos and files</label>
       <label class="dropzone" id="drop"><input id="ff" type="file" multiple accept="image/*,video/*,application/pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.csv,.zip,.cpp,.sql,.java,.py">
         <strong>Tap to add files</strong> or drop them here<br><span class="small">Photos are shrunk automatically. 50 MB max per file. For long videos, paste a YouTube link instead.</span></label>
+      <div class="storage-line" id="storeLine"></div>
       <div id="atts"></div>
       <div class="save-bar"><span class="status" id="fstat">${restored ? 'Unsaved changes' : ''}</span>
         ${!isPub ? `<button type="button" class="btn" data-act="save" data-s="draft">Save draft</button>` : ''}
         <button type="button" class="btn primary" data-act="save" data-s="published">${isPub ? 'Save changes' : 'Publish'}</button>
       </div>
     </form></div>`;
+
+  // --- the Docs-style editor ---
+  if (!window.Quill) {
+    $('#qed').innerHTML = '<p class="muted" style="padding:20px">The editor couldn\'t load. Check your internet and refresh.</p>';
+  } else {
+    Q = new window.Quill('#qed', {
+      theme: 'snow',
+      placeholder: 'Start typing your notes…',
+      formats: ['header', 'font', 'size', 'bold', 'italic', 'underline', 'strike', 'color', 'background', 'link', 'blockquote', 'code-block', 'align', 'list', 'indent', 'script'],
+      modules: {
+        toolbar: { container: '#qtool', handlers: { undo() { this.quill.history.undo(); }, redo() { this.quill.history.redo(); } } },
+        history: { delay: 800, maxStack: 300, userOnly: true },
+        keyboard: { bindings: { redo: { key: 'y', shortKey: true, handler() { Q.history.redo(); return false; } } } },
+      },
+    });
+    if (restored && local.v.delta) Q.setContents(local.v.delta, 'silent');
+    else if (restored && local.v.body) Q.clipboard.dangerouslyPasteHTML(cleanHtml(local.v.body), 'silent');
+    else if (n) loadBody(n);
+    Q.history.clear();
+    Q.on('text-change', () => { dirty(); wordCount(); });
+    // Pasted or dropped pictures become attachments (not giant text inside the note)
+    Q.root.addEventListener('paste', (e) => { const fl = [...(e.clipboardData?.files || [])]; if (fl.length) { e.preventDefault(); e.stopPropagation(); addFiles(fl); } }, true);
+    Q.root.addEventListener('drop', (e) => { const fl = [...(e.dataTransfer?.files || [])]; if (fl.length) { e.preventDefault(); e.stopPropagation(); addFiles(fl); } }, true);
+    wordCount();
+  }
 
   const fc = $('#fc'), fs = $('#fs');
   const fillSections = (keep) => {
@@ -475,27 +561,58 @@ function viewEditor(n, presetClass) {
   };
   fillSections(v.section_id);
   fc.onchange = () => { fillSections(''); dirty(); };
-  $('#nf').addEventListener('input', dirty);
-  $('#nf').addEventListener('change', (e) => { if (e.target.id !== 'ff') dirty(); });
+  ['#ft', '#ftag', '#fs'].forEach((sel) => $(sel).addEventListener('input', dirty));
   $('#ff').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
   const drop = $('#drop');
   ['dragenter', 'dragover'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add('over'); }));
   ['dragleave', 'drop'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
   drop.addEventListener('drop', (e) => addFiles(e.dataTransfer.files));
-  $('#fb').addEventListener('paste', (e) => { const fl = [...(e.clipboardData?.files || [])]; if (fl.length) { e.preventDefault(); addFiles(fl); } });
 
   if (n) loadExisting(n.id); else drawAtts();
   if (restored) F.dirty = true;
+  refreshStorage(true);
+}
+async function loadBody(n) {
+  if (!isHtml(n)) { Q.clipboard.dangerouslyPasteHTML(md(n.body), 'silent'); Q.history.clear(); wordCount(); return; }
+  const { data } = await sb.from('notes').select('body_delta').eq('id', n.id).maybeSingle();
+  if (!Q || F?.id !== n.id) return;
+  if (data?.body_delta?.ops) Q.setContents(data.body_delta, 'silent');
+  else Q.clipboard.dangerouslyPasteHTML(cleanHtml(n.body), 'silent');
+  Q.history.clear(); wordCount();
+}
+function wordCount() {
+  const el = $('#wc'); if (!el || !Q) return;
+  const w = Q.getText().trim().split(/\s+/).filter(Boolean).length;
+  el.textContent = `${w} word${w === 1 ? '' : 's'}`;
+}
+async function refreshStorage(warn) {
+  const used = await storageUsed();
+  if (!F) return;
+  F.used = used;
+  const pct = Math.min(100, (used / FREE_STORAGE) * 100);
+  const line = $('#storeLine');
+  if (line) line.innerHTML = `<span>Binder storage: ${mb(used)} of 1 GB</span><div class="meter"><i class="${pct > STORAGE_WARN * 100 ? 'warn' : ''}" style="width:${pct.toFixed(1)}%"></i></div>`;
+  if (warn && used >= FREE_STORAGE * STORAGE_WARN && !S.warnedStorage) {
+    S.warnedStorage = true;
+    showModal({
+      title: used >= FREE_STORAGE * 0.98 ? 'Storage is full' : 'Storage is almost full',
+      bad: used >= FREE_STORAGE * 0.98,
+      html: `<p>The binder has used <strong>${mb(used)} of its free 1 GB</strong> for files.</p>${LINK_TIP}<p>Admins can free up space by deleting old notes with big files.</p>`,
+    });
+  }
 }
 function formValues() {
-  return { class_id: $('#fc').value, section_id: $('#fs').value, title: $('#ft').value, body: $('#fb').value, tags: $('#ftag').value };
+  return {
+    class_id: $('#fc').value, section_id: $('#fs').value, title: $('#ft').value, tags: $('#ftag').value,
+    body: Q ? Q.root.innerHTML : '', delta: Q ? Q.getContents() : null, text: Q ? Q.getText().trim() : '',
+  };
 }
 function dirty() {
   if (!F) return;
   F.dirty = true;
   $('#fstat').textContent = 'Unsaved changes';
   clearTimeout(dirty.t);
-  dirty.t = setTimeout(() => { if (F && $('#nf')) { writeLocal(localKey(), { savedAt: new Date().toISOString(), v: formValues() }); $('#fstat').textContent = 'Saved on this device'; } }, 700);
+  dirty.t = setTimeout(() => { if (F && $('#nf')) { const v = formValues(); delete v.text; writeLocal(localKey(), { savedAt: new Date().toISOString(), v }); $('#fstat').textContent = 'Saved on this device'; } }, 700);
 }
 async function loadExisting(noteId) {
   const { data } = await sb.from('attachments').select('*').eq('note_id', noteId).order('created_at');
@@ -507,10 +624,20 @@ async function loadExisting(noteId) {
   drawAtts();
 }
 function addFiles(list) {
+  const tooBig = [];
   for (const f of list) {
-    if (f.size > MAX_FILE && !f.type.startsWith('image/')) { toast(`${f.name} is over 50 MB. Upload it to YouTube or Google Drive and paste the link instead.`); continue; }
+    if (f.size > MAX_FILE && !f.type.startsWith('image/')) { tooBig.push(f); continue; }
     F.files.push({ file: f, thumb: f.type.startsWith('image/') ? URL.createObjectURL(f) : '' });
   }
+  if (tooBig.length) showModal({
+    title: tooBig.length > 1 ? 'Some files are too big' : 'That file is too big',
+    html: `<p>${tooBig.map((f) => `<strong>${esc(f.name)}</strong> (${size(f.size)})`).join(', ')} ${tooBig.length > 1 ? 'are' : 'is'} over the <strong>50 MB</strong> limit per file, so ${tooBig.length > 1 ? "they weren't" : "it wasn't"} added.</p>${LINK_TIP}`,
+  });
+  const adding = F.files.reduce((t, x) => t + x.file.size, 0);
+  if (F.used != null && F.used + adding > FREE_STORAGE) showModal({
+    title: 'Not enough storage left', bad: true,
+    html: `<p>These files need about <strong>${mb(adding)}</strong>, but the binder only has <strong>${mb(Math.max(0, FREE_STORAGE - F.used))}</strong> of its free 1 GB left. Photos get shrunk, so some may still fit.</p>${LINK_TIP}`,
+  });
   F.dirty = true; $('#fstat').textContent = 'Unsaved changes';
   drawAtts();
 }
@@ -544,7 +671,21 @@ async function saveNote(status) {
   const v = formValues();
   const title = v.title.trim() || (status === 'draft' ? 'Untitled draft' : '');
   if (!title) { toast('Give your note a title first.'); $('#ft').focus(); return; }
-  if (status === 'published' && !v.body.trim() && !F.files.length && !F.existing.filter((a) => !F.removed.includes(a.id)).length) { toast('Add some notes or a file before publishing.'); return; }
+  if (status === 'published' && !v.text && !F.files.length && !F.existing.filter((a) => !F.removed.includes(a.id)).length) { toast('Add some notes or a file before publishing.'); return; }
+  // Check there's room for the new files before anything is saved
+  if (F.files.length) {
+    const used = await storageUsed(); F.used = used;
+    const adding = F.files.reduce((t, x) => t + (x.file.type.startsWith('image/') ? Math.min(x.file.size, 600 * 1024) : x.file.size), 0);
+    if (used + adding > FREE_STORAGE) {
+      const choice = await showModal({
+        title: 'Storage is full', bad: true,
+        html: `<p>The binder has used <strong>${mb(used)} of its free 1 GB</strong>, so these files won't fit.</p>${LINK_TIP}`,
+        actions: [{ label: 'Go back', value: null }, { label: 'Save without the files', value: 'nofiles', primary: true }],
+      });
+      if (choice !== 'nofiles') return;
+      F.files = []; drawAtts();
+    }
+  }
   F.saving = true;
   $$('[data-act="save"]').forEach((b) => (b.disabled = true));
   const stat = $('#fstat');
@@ -553,7 +694,7 @@ async function saveNote(status) {
     const tags = [...new Set(v.tags.split(',').map((t) => t.trim().toLowerCase().replace(/^#/, '')).filter(Boolean))].slice(0, 12);
     const existing = F.id ? S.notes.find((x) => x.id === F.id) : null;
     const row = {
-      class_id: v.class_id, section_id: v.section_id || null, title, body: v.body, tags, status,
+      class_id: v.class_id, section_id: v.section_id || null, title, body: v.text ? v.body : '', body_format: 'html', body_delta: v.text ? v.delta : null, tags, status,
       published_at: status === 'published' ? existing?.published_at || new Date().toISOString() : null,
     };
     stat.textContent = 'Saving…';
@@ -592,27 +733,14 @@ async function saveNote(status) {
     toast(status === 'draft' ? 'Draft saved. Only you can see it.' : 'Published. Thanks for sharing!');
     location.hash = status === 'draft' ? '#/drafts' : `#/note/${id}`;
   } catch (e) {
-    toast(friendlyError(e));
+    if (/quota|exceeded|storage limit|insufficient/i.test(String(e?.message || ''))) {
+      showModal({ title: 'Storage is full', bad: true, html: `<p>The upload was stopped because the binder's free 1 GB of storage is full. Your note text was saved.</p>${LINK_TIP}` });
+    } else toast(friendlyError(e));
     if (stat) stat.textContent = 'Not saved yet';
     if (F) F.saving = false;
     $$('[data-act="save"]').forEach((b) => (b.disabled = false));
   }
 }
-function formatText(kind) {
-  const ta = $('#fb'); const s = ta.selectionStart, e = ta.selectionEnd, sel = ta.value.slice(s, e);
-  const lineStart = ta.value.lastIndexOf('\n', s - 1) + 1;
-  let insert, start = s, end = e;
-  if (kind === 'bold') insert = `**${sel || 'bold text'}**`;
-  else if (kind === 'code') insert = sel.includes('\n') ? '```\n' + sel + '\n```' : '`' + (sel || 'code') + '`';
-  else if (kind === 'link') insert = /^https:\/\//.test(sel.trim()) ? sel.trim() : `[${sel || 'link text'}](https://)`;
-  else {
-    const prefix = kind === 'h' ? '## ' : kind === 'ul' ? '- ' : '1. ';
-    start = lineStart; const block = ta.value.slice(lineStart, e) || '';
-    insert = block.split('\n').map((l, i) => (kind === 'ol' ? `${i + 1}. ` : prefix) + l.replace(/^(#{1,3}|[-*•]|\d+[.)])\s+/, '')).join('\n');
-  }
-  ta.setRangeText(insert, start, end, 'end'); ta.focus(); dirty();
-}
-
 /* ------------------------------------------------------------------ */
 /* Drafts                                                              */
 /* ------------------------------------------------------------------ */
@@ -651,7 +779,7 @@ function viewMe() {
 /* ------------------------------------------------------------------ */
 function viewAdmin() {
   const pub = published();
-  const used = S.notes.reduce((t, n) => t + n.attachments.reduce((a, x) => a + (Number(x.size) || 0), 0), 0);
+  const used = S.notes.reduce((t, n) => t + n.attachments.reduce((a, x) => a + (Number(x.size) || 0), 0), 0); // refined below
   const pct = Math.min(100, (used / FREE_STORAGE) * 100);
   app.innerHTML = `<div class="page-head"><h1>Admin</h1><p>Set up classes, approve classmates and keep the binder tidy.</p></div>
     <div class="stats">
@@ -661,7 +789,7 @@ function viewAdmin() {
       <div class="stat"><b>${size(used)}</b><span>files stored</span></div>
     </div>
     <div class="meter" aria-label="Storage used"><i class="${pct > 85 ? 'warn' : ''}" style="width:${pct.toFixed(1)}%"></i></div>
-    <p class="hint">${pct.toFixed(1)}% of the free 1 GB. When it gets close, delete old notes with big files (deleting a note deletes its files too).</p>
+    <p class="hint"><span id="useTxt">${pct.toFixed(1)}% of the free 1 GB.</span> When it gets close, delete old notes with big files (deleting a note deletes its files too).</p>
 
     <div class="section-title"><h2>Classes</h2></div>
     ${S.classes.map((c) => adminClass(c)).join('')}
@@ -686,6 +814,12 @@ function viewAdmin() {
   };
   loadMembers();
   loadAdminRequests();
+  storageUsed().then((real) => {
+    const p = Math.min(100, (real / FREE_STORAGE) * 100), m = $('.meter i');
+    if (!m || parts()[0] !== 'admin') return;
+    m.style.width = p.toFixed(1) + '%'; m.classList.toggle('warn', p > STORAGE_WARN * 100);
+    const t = $('#useTxt'); if (t) t.textContent = `${mb(real)} of the free 1 GB used (${p.toFixed(1)}%).`;
+  });
 }
 async function loadMyRequest() {
   const box = $('#adminReq'); if (!box) return;
@@ -741,8 +875,6 @@ async function loadMembers() {
 /* One click handler for everything                                    */
 /* ------------------------------------------------------------------ */
 document.addEventListener('click', async (e) => {
-  const fmt = e.target.closest('[data-fmt]');
-  if (fmt) { formatText(fmt.dataset.fmt); return; }
   const b = e.target.closest('[data-act]'); if (!b) return;
   const { act, id } = b.dataset;
   const run = async (fn, ok) => { b.disabled = true; try { await fn(); if (ok) toast(ok); await loadAll(); softRender(); } catch (err) { toast(friendlyError(err)); } finally { if (b.isConnected) b.disabled = false; } };
@@ -760,13 +892,6 @@ document.addEventListener('click', async (e) => {
     case 'gotag': S.lastClass = b.dataset.cls; S.sec = 'all'; S.tag = b.dataset.tag; location.hash = '#/class/' + b.dataset.cls; return;
     case 'searchtag': S.q = b.dataset.tag; $('#q').value = S.q; return drawResults();
     case 'zoom': { const lb = $('#lightbox'); lb.querySelector('img').src = b.dataset.src; lb.hidden = false; return; }
-    case 'mode': {
-      const pv = $('#pv'), ta = $('#fb'), prev = b.dataset.m === 'preview';
-      $$('[data-act="mode"]').forEach((x) => x.classList.toggle('on', x === b));
-      pv.innerHTML = md(ta.value) || '<p class="muted">Nothing to preview yet.</p>';
-      pv.hidden = !prev; ta.hidden = prev; $('.toolbar').style.visibility = prev ? 'hidden' : 'visible';
-      return;
-    }
     case 'discardlocal': { writeLocal(localKey(), null); const keep = F?.id; F = null; if (keep) { location.hash = '#/note/' + keep; } else { render(); } return; }
     case 'rmold': F.removed.push(F.existing[+b.dataset.i].id); F.dirty = true; return drawAtts();
     case 'rmnew': { const x = F.files.splice(+b.dataset.i, 1)[0]; if (x?.thumb) URL.revokeObjectURL(x.thumb); return drawAtts(); }

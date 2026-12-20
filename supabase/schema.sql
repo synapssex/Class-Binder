@@ -231,3 +231,14 @@ create policy "see own request or all if admin" on public.admin_requests for sel
   using (user_id = auth.uid() or public.is_admin());
 create policy "cancel own request or admin decides" on public.admin_requests for delete to authenticated
   using (user_id = auth.uid() or public.is_admin());
+
+-- =====================================================================
+-- Rich-text notes (Docs-style editor) and storage usage
+-- =====================================================================
+alter table public.notes add column if not exists body_format text not null default 'markdown';
+alter table public.notes add column if not exists body_delta jsonb;
+create or replace function public.storage_used() returns bigint
+language sql stable security definer set search_path = public as $$
+  select case when public.is_member() then coalesce(sum(size), 0)::bigint else 0 end from public.attachments;
+$$;
+grant execute on function public.storage_used() to authenticated;
