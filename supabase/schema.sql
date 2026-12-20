@@ -215,3 +215,19 @@ insert into public.sections (class_id, name, position)
 select c.id, s.name, s.pos
 from public.classes c
 cross join (values ('Lecture notes', 1), ('Past papers', 2), ('Assignments', 3), ('Video guides', 4)) as s(name, pos);
+
+-- =====================================================================
+-- Admin requests: members can ask to become an admin; admins approve
+-- =====================================================================
+create table if not exists public.admin_requests (
+  user_id uuid primary key default auth.uid() references public.profiles (id) on delete cascade,
+  reason text not null default '' check (char_length(reason) <= 300),
+  created_at timestamptz not null default now()
+);
+alter table public.admin_requests enable row level security;
+create policy "request admin for yourself" on public.admin_requests for insert to authenticated
+  with check (user_id = auth.uid() and public.is_member() and not public.is_admin());
+create policy "see own request or all if admin" on public.admin_requests for select to authenticated
+  using (user_id = auth.uid() or public.is_admin());
+create policy "cancel own request or admin decides" on public.admin_requests for delete to authenticated
+  using (user_id = auth.uid() or public.is_admin());

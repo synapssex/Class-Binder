@@ -632,10 +632,11 @@ function viewMe() {
   app.innerHTML = `<div class="page-head row" style="gap:14px"><img src="${esc(avatar(S.me))}" alt="" style="width:56px;height:56px;border-radius:50%;object-fit:cover">
       <div><h1 style="font-size:24px">${esc(S.me.display_name || 'You')}</h1><div class="muted small">${esc(S.session.user.email || '')} · ${isAdmin() ? 'Admin' : 'Member'}</div></div></div>
     <form id="meForm"><label for="dn">Name classmates see</label><div class="row"><input id="dn" class="grow" style="flex:1 1 200px" maxlength="60" value="${esc(S.me.display_name || '')}"><button class="btn">Save</button></div></form>
-    ${isAdmin() ? `<a class="btn block" href="#/admin" style="margin-top:20px">Open admin panel</a>` : ''}
+    ${isAdmin() ? `<a class="btn block" href="#/admin" style="margin-top:20px">Open admin panel</a>` : '<div id="adminReq" style="margin-top:20px"></div>'}
     <div class="section-title"><h2>My notes</h2><span class="muted small">${mine.length}</span></div>
     ${mine.length ? `<div class="notes">${mine.map((n) => noteRow(n)).join('')}</div>` : '<p class="muted">You haven’t published anything yet.</p>'}
     <button class="btn block" data-act="signout" style="margin-top:28px">Sign out</button>`;
+  if (!isAdmin()) loadMyRequest();
   $('#meForm').onsubmit = async (e) => {
     e.preventDefault();
     const name = $('#dn').value.trim(); if (!name) return;
@@ -666,6 +667,7 @@ function viewAdmin() {
     ${S.classes.map((c) => adminClass(c)).join('')}
     <button class="btn hl" data-act="addclass" style="margin-top:6px">+ Add a class</button>
 
+    <div id="adminReqs"></div>
     <div class="section-title"><h2>Members</h2></div>
     <label class="switch"><span>New sign-ups need my approval<div class="hint" style="font-weight:400">Turn on if strangers might find the link.</div></span>
       <input type="checkbox" id="reqApp" ${S.settings.require_approval ? 'checked' : ''}></label>
@@ -683,6 +685,29 @@ function viewAdmin() {
     toast(e.target.checked ? 'New sign-ups will wait for approval.' : 'Anyone who signs in can join.');
   };
   loadMembers();
+  loadAdminRequests();
+}
+async function loadMyRequest() {
+  const box = $('#adminReq'); if (!box) return;
+  const { data, error } = await sb.from('admin_requests').select('*').eq('user_id', S.me.id).maybeSingle();
+  if (!$('#adminReq')) return;
+  if (error) { box.innerHTML = ''; return; }
+  box.innerHTML = data
+    ? `<div class="panel" style="padding:14px"><strong>Admin request sent</strong><p class="hint" style="margin:4px 0 10px">Sent ${when(data.created_at)}. An admin will approve or decline it.</p><button class="btn sm ghost danger" data-act="cancelreq">Cancel request</button></div>`
+    : `<details class="panel"><summary>Request admin access<span class="chev">›</span></summary><div class="body">
+        <p class="hint" style="margin-top:0">Admins can edit classes, approve members and remove notes.</p>
+        <label for="reqWhy">Why do you want to help run the binder? (optional)</label><input id="reqWhy" maxlength="300" placeholder="e.g. I'm class rep for CS217">
+        <button class="btn primary block" data-act="reqadmin" style="margin-top:12px">Send request</button></div></details>`;
+}
+async function loadAdminRequests() {
+  const box = $('#adminReqs'); if (!box) return;
+  const { data, error } = await sb.from('admin_requests').select('user_id,reason,created_at,profile:profiles(display_name,avatar_url)').order('created_at');
+  if (!$('#adminReqs') || error || !data?.length) { if (box) box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="section-title"><h2>Admin requests</h2><span class="badge">${data.length}</span></div>
+    <div class="panel" style="padding:4px 14px">${data.map((r) => `<div class="line-item"><img src="${esc(avatar(r.profile))}" alt="">
+      <span class="nm">${esc(r.profile?.display_name || 'A classmate')}<div class="hint" style="margin:0;white-space:normal">${r.reason ? '“' + esc(r.reason) + '” · ' : ''}${when(r.created_at)}</div></span>
+      <button class="btn sm primary" data-act="approvereq" data-id="${esc(r.user_id)}">Approve</button>
+      <button class="btn sm ghost danger" data-act="declinereq" data-id="${esc(r.user_id)}">Decline</button></div>`).join('')}</div>`;
 }
 function adminClass(c) {
   const secs = S.sections.filter((s) => s.class_id === c.id);
@@ -777,6 +802,31 @@ document.addEventListener('click', async (e) => {
       const k = S.notes.filter((n) => n.section_id === id).length;
       if (!confirmTap(b)) return;
       return run(async () => { const { error } = await sb.from('sections').delete().eq('id', id); if (error) throw error; }, k ? `Section deleted. Its ${k} note${k > 1 ? 's moved' : ' moved'} to General.` : 'Section deleted.');
+    }
+    case 'reqadmin': {
+      b.disabled = true;
+      const { error } = await sb.from('admin_requests').insert({ user_id: S.me.id, reason: ($('#reqWhy')?.value || '').trim().slice(0, 300) });
+      if (error) { b.disabled = false; return toast(friendlyError(error)); }
+      toast('Request sent.'); return loadMyRequest();
+    }
+    case 'cancelreq': {
+      if (!confirmTap(b)) return;
+      const { error } = await sb.from('admin_requests').delete().eq('user_id', S.me.id);
+      if (error) return toast(friendlyError(error));
+      toast('Request cancelled.'); return loadMyRequest();
+    }
+    case 'approvereq': {
+      b.disabled = true;
+      const up = await sb.from('profiles').update({ role: 'admin' }).eq('id', id);
+      if (up.error) { b.disabled = false; return toast(friendlyError(up.error)); }
+      await sb.from('admin_requests').delete().eq('user_id', id);
+      toast('Approved. They are an admin now.'); loadAdminRequests(); return loadMembers();
+    }
+    case 'declinereq': {
+      if (!confirmTap(b)) return;
+      const { error } = await sb.from('admin_requests').delete().eq('user_id', id);
+      if (error) return toast(friendlyError(error));
+      toast('Request declined.'); return loadAdminRequests();
     }
     case 'approve': return memberUpdate(b, id, { approved: true }, 'Approved.');
     case 'block': if (!confirmTap(b)) return; return memberUpdate(b, id, { approved: false, role: 'member' }, 'Access removed.');
