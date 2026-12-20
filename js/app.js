@@ -388,21 +388,15 @@ function classCard(c) {
     <span class="info"><span class="name">${esc(c.name)}</span><span class="sub">${n} note${n === 1 ? '' : 's'}</span></span></a>`;
 }
 function viewHome() {
-  const pub = published();
   const drafts = myDrafts().sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
-  const pinned = pub.filter((n) => n.pinned);
-  const videos = pub.filter(hasVideo);
   app.innerHTML = `<div class="page-head"><h1>Hey ${esc(firstName(S.me.display_name) || 'there')}</h1><p>${esc(CFG.TAGLINE)}</p></div>
     ${searchBox('Search all notes, tags and classes')}
     <div id="results"></div>
     <div id="whenEmpty">
       ${drafts.length ? catRow('Keep writing', drafts) : ''}
-      ${S.classes.length ? `<section class="nrow"><div class="nrow-h"><h2>Your classes</h2><a class="more" href="#/" data-act="allclasses">See all</a></div>
-        ${S.showAllClasses ? `<div class="classes">${S.classes.map(classCard).join('')}</div>` : `<div class="nrow-wrap"><button class="nav prev" data-act="scrollrow" data-dir="-1" aria-label="Scroll left">‹</button><div class="nrow-s posters">${S.classes.map(classCard).join('')}</div><button class="nav next" data-act="scrollrow" data-dir="1" aria-label="Scroll right">›</button></div>`}</section>`
-        : `<div class="empty">${isAdmin() ? 'No classes yet. Add them in <a href="#/admin">Admin</a>.' : 'The admin hasn’t added classes yet.'}</div>`}
-      ${pinned.length ? catRow('Pinned', pinned) : ''}
-      ${pub.length ? catRow('Just added', pub.slice(0, 20)) : `<div class="empty" style="margin-top:20px">No notes yet. <a href="#/new">Share the first one.</a></div>`}
-      ${videos.length ? catRow('Video guides', videos.slice(0, 20)) : ''}
+      <section class="nrow"><div class="nrow-h"><h2>Your classes</h2><span class="muted small">Tap a class to see its notes</span></div>
+      ${S.classes.length ? `<div class="classes">${S.classes.map(classCard).join('')}</div>`
+        : `<div class="empty">${isAdmin() ? 'No classes yet. Add them in <a href="#/admin">Admin</a>.' : 'The admin hasn’t added classes yet.'}</div>`}</section>
     </div>`;
   drawResults(); hydrateThumbs();
 }
@@ -1146,7 +1140,6 @@ document.addEventListener('click', async (e) => {
     case 'tag': S.tag = S.tag === b.dataset.tag ? null : b.dataset.tag; return render();
     case 'gotag': case 'hubtag': S.lastClass = b.dataset.cls; S.sec = 'all'; S.tag = b.dataset.tag; location.hash = '#/class/' + b.dataset.cls + '/notes'; return;
     case 'seeall': e.preventDefault(); S.sec = b.dataset.sec || 'all'; S.tag = null; location.hash = b.getAttribute('href'); return;
-    case 'allclasses': e.preventDefault(); S.showAllClasses = !S.showAllClasses; b.textContent = S.showAllClasses ? 'Show less' : 'See all'; return render();
     case 'scrollrow': { const sc = b.parentElement.querySelector('.nrow-s'); sc.scrollBy({ left: +b.dataset.dir * sc.clientWidth * 0.85, behavior: 'smooth' }); return; }
     case 'searchtag': S.q = b.dataset.tag; $('#q').value = S.q; return drawResults();
     case 'zoom': { const lb = $('#lightbox'); lb.querySelector('img').src = b.dataset.src; lb.hidden = false; return; }
